@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, beforeEach } from 'bun:test';
 import { plugin } from 'bun';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createPrivateSchemaClient, executeAsServiceRole } from '../supabase/functions/_shared/privateDb.ts';
 
 // Resolve Deno esm.sh @supabase/supabase-js import to local npm @supabase/supabase-js for Bun tests
 plugin({
@@ -537,6 +538,7 @@ function createMockSupabase(initial?: Partial<MockState>) {
     deps: {
       adminClient: client as unknown as import('@supabase/supabase-js').SupabaseClient,
       anonClient: client as unknown as import('@supabase/supabase-js').SupabaseClient,
+      privateClient: client.schema('gma_private') as unknown as import('../supabase/functions/_shared/privateDb.ts').PrivateSchemaClient,
     },
   };
 }
@@ -794,6 +796,65 @@ describe('1. V2.1 SQL Migration & Rollback Structural Verification', () => {
   });
 });
 
+describe('Private schema PostgreSQL adapter', () => {
+  it('parameterizes values and rejects identifiers outside the private allowlist', async () => {
+    let capturedQuery = '';
+    let capturedArgs: unknown[] = [];
+    const privateClient = createPrivateSchemaClient(async (query, args) => {
+      capturedQuery = query;
+      capturedArgs = args;
+      return { rows: [{ staff_id: 'staff-1' }], rowCount: 1 };
+    });
+
+    const result = await privateClient
+      .from('staff_auth_identities')
+      .select('staff_id')
+      .eq('username', "admin' OR '1'='1")
+      .maybeSingle();
+
+    expect(result).toEqual({ data: { staff_id: 'staff-1' }, error: null });
+    expect(capturedQuery).toContain('"username" = $1');
+    expect(capturedQuery).not.toContain("admin' OR '1'='1");
+    expect(capturedArgs).toEqual(["admin' OR '1'='1"]);
+
+    const invalidColumn = await privateClient
+      .from('staff_auth_identities')
+      .select('staff_id; DROP TABLE staff_profiles')
+      .maybeSingle();
+    expect(invalidColumn.error).not.toBeNull();
+    expect(invalidColumn.data).toBeNull();
+  });
+
+  it('sets the service role inside a transaction and rolls back failed queries', async () => {
+    const statements: string[] = [];
+    let released = false;
+    const pool = {
+      async connect() {
+        return {
+          async queryObject(query: string) {
+            statements.push(query);
+            if (query === 'SELECT broken') throw new Error('query failed');
+            return { rows: [], rowCount: 0 };
+          },
+          release() {
+            released = true;
+          },
+        };
+      },
+    } as unknown as Parameters<typeof executeAsServiceRole>[0];
+
+    await expect(executeAsServiceRole(pool, 'SELECT broken', [])).rejects.toThrow('query failed');
+    expect(statements).toEqual([
+      'BEGIN',
+      'SET LOCAL ROLE service_role',
+      "SET LOCAL statement_timeout = '5000ms'",
+      'SELECT broken',
+      'ROLLBACK',
+    ]);
+    expect(released).toBe(true);
+  });
+});
+
 describe('2. Shared Edge Security Utilities (CORS, Timing-Safe, IP, Parent HMAC Token)', () => {
   it('enforces exact CORS origin allowlist and omits ACAO for unknown origins', () => {
     const okReq = new Request('https://fn.test', { headers: { origin: 'https://portal.gma.ac.zm' } });
@@ -846,10 +907,8 @@ describe('2. Shared Edge Security Utilities (CORS, Timing-Safe, IP, Parent HMAC 
 
   it('fails closed on PIN database errors, malformed results and verification timeout', async () => {
     const errorClient = {
-      schema: () => ({
-        rpc: () => Promise.resolve({ data: null, error: new Error('database unavailable') }),
-      }),
-    } as unknown as import('@supabase/supabase-js').SupabaseClient;
+      rpc: () => Promise.resolve({ data: null, error: new Error('database unavailable') }),
+    } as unknown as Parameters<typeof sharedMod.verifyLearnerPinWithTimeout>[0];
 
     const errorResult = await sharedMod.verifyLearnerPinWithTimeout(
       errorClient,
@@ -862,10 +921,8 @@ describe('2. Shared Edge Security Utilities (CORS, Timing-Safe, IP, Parent HMAC 
     expect(errorResult.learnerId).toBeNull();
 
     const malformedClient = {
-      schema: () => ({
-        rpc: () => Promise.resolve({ data: [{ unexpected: true }], error: null }),
-      }),
-    } as unknown as import('@supabase/supabase-js').SupabaseClient;
+      rpc: () => Promise.resolve({ data: [{ unexpected: true }], error: null }),
+    } as unknown as Parameters<typeof sharedMod.verifyLearnerPinWithTimeout>[0];
 
     const malformedResult = await sharedMod.verifyLearnerPinWithTimeout(
       malformedClient,
@@ -877,10 +934,8 @@ describe('2. Shared Edge Security Utilities (CORS, Timing-Safe, IP, Parent HMAC 
     expect(malformedResult.ok).toBe(false);
 
     const timeoutClient = {
-      schema: () => ({
-        rpc: () => new Promise(() => {}),
-      }),
-    } as unknown as import('@supabase/supabase-js').SupabaseClient;
+      rpc: () => new Promise(() => {}),
+    } as unknown as Parameters<typeof sharedMod.verifyLearnerPinWithTimeout>[0];
 
     const timeoutResult = await sharedMod.verifyLearnerPinWithTimeout(
       timeoutClient,

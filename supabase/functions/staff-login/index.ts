@@ -36,8 +36,9 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
 
   let adminClient;
   let anonClient;
+  let privateClient;
   try {
-    ({ adminClient, anonClient } = getSupabaseClients(deps));
+    ({ adminClient, anonClient, privateClient } = getSupabaseClients(deps));
   } catch {
     return jsonResponse(
       { success: false, error: 'Server authentication environment incomplete.' },
@@ -67,8 +68,8 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
   ]);
 
   const [ipRl, userRl] = await Promise.all([
-    checkRateLimit(adminClient, ipBucketKey),
-    checkRateLimit(adminClient, userBucketKey),
+    checkRateLimit(privateClient, ipBucketKey),
+    checkRateLimit(privateClient, userBucketKey),
   ]);
 
   if (ipRl.unavailable || userRl.unavailable) {
@@ -91,8 +92,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     );
   }
 
-  const { data: identity } = await adminClient
-    .schema('gma_private')
+  const { data: identity } = await privateClient
     .from('staff_auth_identities')
     .select('staff_id, school_id, auth_user_id, internal_auth_email')
     .eq('username', username)
@@ -100,8 +100,8 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
 
   if (!identity) {
     await Promise.all([
-      consumeRateLimit(adminClient, ipBucketKey, 'staff_login_ip', 5, 15),
-      consumeRateLimit(adminClient, userBucketKey, 'staff_login_user', 12, 15),
+      consumeRateLimit(privateClient, ipBucketKey, 'staff_login_ip', 5, 15),
+      consumeRateLimit(privateClient, userBucketKey, 'staff_login_user', 12, 15),
     ]);
     return jsonResponse({ success: false, error: 'Invalid username or password.' }, 401, cors.headers);
   }
@@ -114,8 +114,8 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
 
   if (!staffProfile || staffProfile.status !== 'active') {
     await Promise.all([
-      consumeRateLimit(adminClient, ipBucketKey, 'staff_login_ip', 5, 15),
-      consumeRateLimit(adminClient, userBucketKey, 'staff_login_user', 12, 15),
+      consumeRateLimit(privateClient, ipBucketKey, 'staff_login_ip', 5, 15),
+      consumeRateLimit(privateClient, userBucketKey, 'staff_login_user', 12, 15),
     ]);
     if (staffProfile) {
       await adminClient.from('audit_logs').insert({
@@ -138,8 +138,8 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
 
   if (signInErr || !authResult.session) {
     await Promise.all([
-      consumeRateLimit(adminClient, ipBucketKey, 'staff_login_ip', 5, 15),
-      consumeRateLimit(adminClient, userBucketKey, 'staff_login_user', 12, 15),
+      consumeRateLimit(privateClient, ipBucketKey, 'staff_login_ip', 5, 15),
+      consumeRateLimit(privateClient, userBucketKey, 'staff_login_user', 12, 15),
     ]);
     await adminClient.from('audit_logs').insert({
       school_id: staffProfile.school_id,
@@ -154,8 +154,8 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
   }
 
   await Promise.all([
-    clearRateLimit(adminClient, ipBucketKey),
-    clearRateLimit(adminClient, userBucketKey),
+    clearRateLimit(privateClient, ipBucketKey),
+    clearRateLimit(privateClient, userBucketKey),
   ]);
 
   const { error: loginTsErr } = await adminClient

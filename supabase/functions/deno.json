@@ -3,6 +3,7 @@
     "strict": true
   },
   "imports": {
-    "@supabase/supabase-js": "https://esm.sh/@supabase/supabase-js@2.49.1"
+    "@supabase/supabase-js": "https://esm.sh/@supabase/supabase-js@2.49.1",
+    "@db/postgres": "jsr:@db/postgres@0.19.5"
   }
 }

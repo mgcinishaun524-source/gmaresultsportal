@@ -39,8 +39,9 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
 
   let adminClient;
   let anonClient;
+  let privateClient;
   try {
-    ({ adminClient, anonClient } = getSupabaseClients(deps));
+    ({ adminClient, anonClient, privateClient } = getSupabaseClients(deps));
   } catch {
     return jsonResponse(
       { success: false, error: 'Server authentication environment incomplete.' },
@@ -73,8 +74,8 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     ]);
 
     const [ipRl, studentRl] = await Promise.all([
-      checkRateLimit(adminClient, ipBucketKey),
-      checkRateLimit(adminClient, studentBucketKey),
+      checkRateLimit(privateClient, ipBucketKey),
+      checkRateLimit(privateClient, studentBucketKey),
     ]);
 
     if (ipRl.unavailable || studentRl.unavailable) {
@@ -97,7 +98,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
       );
     }
 
-    const verdict = await verifyLearnerPinWithTimeout(adminClient, studentId, pin);
+    const verdict = await verifyLearnerPinWithTimeout(privateClient, studentId, pin);
     if (verdict.unavailable) {
       return jsonResponse(
         { success: false, error: 'PIN verification is temporarily unavailable. Please try again later.' },
@@ -107,16 +108,16 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     }
     if (!verdict.ok || !verdict.learnerId) {
       await Promise.all([
-        consumeRateLimit(adminClient, ipBucketKey, 'parent_pin_ip', 5, 15),
-        consumeRateLimit(adminClient, studentBucketKey, 'parent_pin_student', 10, 15),
+        consumeRateLimit(privateClient, ipBucketKey, 'parent_pin_ip', 5, 15),
+        consumeRateLimit(privateClient, studentBucketKey, 'parent_pin_student', 10, 15),
       ]);
       // Uniform error avoids learner enumeration / lock-state oracle
       return jsonResponse({ success: false, error: 'Invalid Student ID or PIN.' }, 401, cors.headers);
     }
 
     await Promise.all([
-      clearRateLimit(adminClient, ipBucketKey),
-      clearRateLimit(adminClient, studentBucketKey),
+      clearRateLimit(privateClient, ipBucketKey),
+      clearRateLimit(privateClient, studentBucketKey),
     ]);
 
     const { data: learner } = await adminClient
@@ -209,7 +210,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     if (!verifiedToken.valid) {
       return jsonResponse({ success: false, error: verifiedToken.error }, 401, cors.headers);
     }
-    const currentSession = await validateParentSessionCurrent(adminClient, verifiedToken.claims);
+    const currentSession = await validateParentSessionCurrent(adminClient, privateClient, verifiedToken.claims);
     if (!currentSession.valid) {
       return jsonResponse({ success: false, error: currentSession.error }, 401, cors.headers);
     }
@@ -238,7 +239,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     }
 
     const bucketKey = await sha256Hex(`parent_change_pin:${verifiedToken.claims.learnerId}:${ip}`);
-    const rl = await checkRateLimit(adminClient, bucketKey);
+    const rl = await checkRateLimit(privateClient, bucketKey);
     if (rl.unavailable) {
       return jsonResponse(
         { success: false, error: 'PIN change is temporarily unavailable. Please try again later.' },
@@ -269,7 +270,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     }
 
     const changeResult = await changeLearnerPinWithTimeout(
-      adminClient,
+      privateClient,
       lrn.id,
       lrn.school_id,
       oldPin,
@@ -283,11 +284,11 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
       );
     }
     if (!changeResult.ok) {
-      await consumeRateLimit(adminClient, bucketKey, 'parent_change_pin', 5, 15);
+      await consumeRateLimit(privateClient, bucketKey, 'parent_change_pin', 5, 15);
       return jsonResponse({ success: false, error: 'Current PIN is incorrect.' }, 401, cors.headers);
     }
 
-    await clearRateLimit(adminClient, bucketKey);
+    await clearRateLimit(privateClient, bucketKey);
 
     const { error: changeAuditError } = await adminClient.from('audit_logs').insert({
       school_id: lrn.school_id,
@@ -323,7 +324,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     if (!verifiedToken.valid) {
       return jsonResponse({ success: false, error: verifiedToken.error }, 401, cors.headers);
     }
-    const currentSession = await validateParentSessionCurrent(adminClient, verifiedToken.claims);
+    const currentSession = await validateParentSessionCurrent(adminClient, privateClient, verifiedToken.claims);
     if (!currentSession.valid) {
       return jsonResponse({ success: false, error: currentSession.error }, 401, cors.headers);
     }
@@ -431,7 +432,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     }
 
     const resetBucketKey = await sha256Hex(`parent_pin_reset:${actor.id}:${lrn.id}:${ip}`);
-    const resetRateLimit = await checkRateLimit(adminClient, resetBucketKey);
+    const resetRateLimit = await checkRateLimit(privateClient, resetBucketKey);
     if (resetRateLimit.unavailable) {
       return jsonResponse(
         { success: false, error: 'PIN reset is temporarily unavailable. Please try again later.' },
@@ -460,8 +461,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     } while (temporaryValue >= limit);
     const temporaryPin = String(1000 + (temporaryValue % 9000));
 
-    const { error: setErr } = await adminClient
-      .schema('gma_private')
+    const { error: setErr } = await privateClient
       .rpc('set_learner_pin', {
         p_learner_id: lrn.id,
         p_plain_pin: temporaryPin,
@@ -470,10 +470,10 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
       });
 
     if (setErr) {
-      await consumeRateLimit(adminClient, resetBucketKey, 'parent_pin_reset', 5, 15);
+      await consumeRateLimit(privateClient, resetBucketKey, 'parent_pin_reset', 5, 15);
       return jsonResponse({ success: false, error: 'Failed to store salted PIN hash.' }, 500, cors.headers);
     }
-    await clearRateLimit(adminClient, resetBucketKey);
+    await clearRateLimit(privateClient, resetBucketKey);
 
     const { error: resetAuditError } = await adminClient.from('audit_logs').insert({
       school_id: actor.school_id,

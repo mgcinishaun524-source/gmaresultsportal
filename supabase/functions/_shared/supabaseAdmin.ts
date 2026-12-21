@@ -1,8 +1,13 @@
 import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
+import {
+  createPostgresPrivateSchemaClient,
+  type PrivateSchemaClient,
+} from './privateDb.ts';
 
 export interface SupabaseClientDeps {
   adminClient?: SupabaseClient;
   anonClient?: SupabaseClient;
+  privateClient?: PrivateSchemaClient;
 }
 
 export interface ParentSessionClaims {
@@ -74,7 +79,7 @@ function attachAbortSignal<T>(request: T, controller: AbortController): T {
 }
 
 export async function verifyLearnerPinWithTimeout(
-  adminClient: SupabaseClient,
+  privateClient: PrivateSchemaClient,
   studentId: string,
   pin: string,
   timeoutMs = RATE_LIMIT_QUERY_TIMEOUT_MS
@@ -93,7 +98,7 @@ export async function verifyLearnerPinWithTimeout(
   const controller = new AbortController();
   try {
     const request = attachAbortSignal(
-      adminClient.schema('gma_private').rpc('verify_learner_pin', {
+      privateClient.rpc('verify_learner_pin', {
         p_student_id: studentId,
         p_plain_pin: pin,
       }),
@@ -165,7 +170,7 @@ export async function verifyLearnerPinWithTimeout(
  * malformed response, or timeout fails closed; authentication must not proceed.
  */
 export async function checkRateLimit(
-  adminClient: SupabaseClient,
+  privateClient: PrivateSchemaClient,
   bucketKey: string,
   timeoutMs = RATE_LIMIT_QUERY_TIMEOUT_MS
 ): Promise<RateLimitResult> {
@@ -185,8 +190,7 @@ export async function checkRateLimit(
 
   const controller = new AbortController();
   try {
-    const request = attachAbortSignal(adminClient
-      .schema('gma_private')
+    const request = attachAbortSignal(privateClient
       .from('auth_rate_limits')
       .select('attempts, window_started_at, locked_until')
       .eq('bucket_key', bucketKey)
@@ -217,19 +221,24 @@ export async function checkRateLimit(
 export function getSupabaseClients(deps?: SupabaseClientDeps): {
   adminClient: SupabaseClient;
   anonClient: SupabaseClient;
+  privateClient: PrivateSchemaClient;
 } {
-  if (deps?.adminClient && deps?.anonClient) {
+  if (deps?.adminClient && deps?.anonClient && deps?.privateClient) {
     return {
       adminClient: deps.adminClient,
       anonClient: deps.anonClient,
+      privateClient: deps.privateClient,
     };
   }
 
   const url = Deno.env.get('SUPABASE_URL') || '';
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
-  const anonKey = Deno.env.get('SUPABASE_ANON_KEY') || '';
+  const serviceKey =
+    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || readDefaultApiKey('SUPABASE_SECRET_KEYS');
+  const anonKey =
+    Deno.env.get('SUPABASE_ANON_KEY') || readDefaultApiKey('SUPABASE_PUBLISHABLE_KEYS');
+  const databaseUrl = Deno.env.get('SUPABASE_DB_URL') || '';
 
-  if (!url || !serviceKey || !anonKey) {
+  if (!url || !serviceKey || !anonKey || !databaseUrl) {
     throw new Error('Missing required Supabase server environment variables.');
   }
 
@@ -244,7 +253,20 @@ export function getSupabaseClients(deps?: SupabaseClientDeps): {
   return {
     adminClient: deps?.adminClient || createClient(url, serviceKey, clientOpts),
     anonClient: deps?.anonClient || createClient(url, anonKey, clientOpts),
+    privateClient: deps?.privateClient || createPostgresPrivateSchemaClient(databaseUrl),
   };
+}
+
+function readDefaultApiKey(name: 'SUPABASE_SECRET_KEYS' | 'SUPABASE_PUBLISHABLE_KEYS'): string {
+  const raw = Deno.env.get(name);
+  if (!raw) return '';
+
+  try {
+    const keys = JSON.parse(raw) as Record<string, unknown>;
+    return typeof keys.default === 'string' ? keys.default : '';
+  } catch {
+    return '';
+  }
 }
 
 export async function sha256Bytes(input: string): Promise<Uint8Array> {
@@ -330,7 +352,7 @@ function isValidClientIp(value: string | undefined): value is string {
  * Store errors, malformed responses, and timeouts all deny authentication.
  */
 export async function consumeRateLimit(
-  adminClient: SupabaseClient,
+  privateClient: PrivateSchemaClient,
   bucketKey: string,
   scope: string,
   maxAttempts = 5,
@@ -360,8 +382,7 @@ export async function consumeRateLimit(
 
   const controller = new AbortController();
   try {
-    const request = attachAbortSignal(adminClient
-      .schema('gma_private')
+    const request = attachAbortSignal(privateClient
       .rpc('consume_rate_limit', {
         p_bucket_key: bucketKey,
         p_scope: scope,
@@ -396,7 +417,7 @@ export async function consumeRateLimit(
 }
 
 export async function changeLearnerPinWithTimeout(
-  adminClient: SupabaseClient,
+  privateClient: PrivateSchemaClient,
   learnerId: string,
   schoolId: string,
   oldPin: string,
@@ -420,7 +441,7 @@ export async function changeLearnerPinWithTimeout(
   const controller = new AbortController();
   try {
     const request = attachAbortSignal(
-      adminClient.schema('gma_private').rpc('change_learner_pin', {
+      privateClient.rpc('change_learner_pin', {
         p_learner_id: learnerId,
         p_school_id: schoolId,
         p_old_pin: oldPin,
@@ -478,14 +499,13 @@ export async function changeLearnerPinWithTimeout(
 }
 
 export async function clearRateLimit(
-  adminClient: SupabaseClient,
+  privateClient: PrivateSchemaClient,
   bucketKey: string,
   timeoutMs = RATE_LIMIT_QUERY_TIMEOUT_MS
 ): Promise<boolean> {
   const controller = new AbortController();
   try {
-    const request = attachAbortSignal(adminClient
-      .schema('gma_private')
+    const request = attachAbortSignal(privateClient
       .from('auth_rate_limits')
       .delete()
       .eq('bucket_key', bucketKey), controller);
@@ -628,6 +648,7 @@ export async function verifyParentSessionToken(
 
 export async function validateParentSessionCurrent(
   adminClient: SupabaseClient,
+  privateClient: PrivateSchemaClient,
   claims: ParentSessionClaims
 ): Promise<{ valid: true } | { valid: false; error: string }> {
   const { data: learner, error: learnerError } = await adminClient
@@ -644,8 +665,7 @@ export async function validateParentSessionCurrent(
     return { valid: false, error: 'Parent session is no longer valid.' };
   }
 
-  const { data: credential, error: credentialError } = await adminClient
-    .schema('gma_private')
+  const { data: credential, error: credentialError } = await privateClient
     .from('learner_pin_credentials')
     .select('pin_session_version')
     .eq('learner_id', claims.learnerId)

@@ -23,8 +23,9 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
   }
 
   let adminClient;
+  let privateClient;
   try {
-    ({ adminClient } = getSupabaseClients(deps));
+    ({ adminClient, privateClient } = getSupabaseClients(deps));
   } catch {
     return jsonResponse(
       { success: false, error: 'Server authentication environment incomplete.' },
@@ -35,8 +36,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
 
   // GET -> Safe status check ONLY: verify BOTH bootstrap lock row and existing admins
   if (req.method === 'GET') {
-    const { data, error } = await adminClient
-      .schema('gma_private')
+    const { data, error } = await privateClient
       .from('system_bootstrap_state')
       .select('is_locked')
       .eq('singleton_key', true)
@@ -81,7 +81,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
   }
 
   const ipHash = await sha256Hex(`bootstrap:${clientIp}`);
-  const rl = await checkRateLimit(adminClient, ipHash);
+  const rl = await checkRateLimit(privateClient, ipHash);
   if (rl.unavailable) {
     return jsonResponse(
       { success: false, error: 'Administrator setup is temporarily unavailable. Please try again later.' },
@@ -102,7 +102,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
 
   const suppliedToken = (req.headers.get('x-gma-bootstrap-token') || '').trim();
   if (!(await timingSafeEqualStrings(suppliedToken, bootstrapSecret))) {
-    await consumeRateLimit(adminClient, ipHash, 'bootstrap', 5, 30);
+    await consumeRateLimit(privateClient, ipHash, 'bootstrap', 5, 30);
     return jsonResponse(
       { success: false, error: 'Invalid one-time bootstrap authorization secret.' },
       403,
@@ -110,11 +110,10 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     );
   }
 
-  await clearRateLimit(adminClient, ipHash);
+  await clearRateLimit(privateClient, ipHash);
 
   // Verify system has NOT already been bootstrapped
-  const { data: existingLock } = await adminClient
-    .schema('gma_private')
+  const { data: existingLock } = await privateClient
     .from('system_bootstrap_state')
     .select('singleton_key, is_locked')
     .eq('singleton_key', true)
@@ -314,8 +313,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     );
   }
 
-  const { error: idErr } = await adminClient
-    .schema('gma_private')
+  const { error: idErr } = await privateClient
     .from('staff_auth_identities')
     .insert({
       staff_id: staffRow.id,
@@ -336,8 +334,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
   }
 
   // Atomic singleton lock — prevents concurrent bootstrap races
-  const { error: lockErr } = await adminClient
-    .schema('gma_private')
+  const { error: lockErr } = await privateClient
     .from('system_bootstrap_state')
     .insert({
       singleton_key: true,
@@ -348,7 +345,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     });
 
   if (lockErr) {
-    await adminClient.schema('gma_private').from('staff_auth_identities').delete().eq('staff_id', staffRow.id);
+    await privateClient.from('staff_auth_identities').delete().eq('staff_id', staffRow.id);
     await adminClient.from('staff_profiles').delete().eq('id', staffRow.id);
     await rollbackAuthUser(authUserId);
     return jsonResponse(

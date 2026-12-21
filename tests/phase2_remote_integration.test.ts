@@ -1380,7 +1380,11 @@ function createPhase2MockSupabase(
           body: method === 'GET' ? undefined : JSON.stringify(opts?.body || {}),
         });
 
-        const deps = { adminClient: serviceClient, anonClient: serviceClient };
+        const deps = {
+          adminClient: serviceClient,
+          anonClient: serviceClient,
+          privateClient: serviceClient.schema('gma_private') as unknown as import('../supabase/functions/_shared/privateDb.ts').PrivateSchemaClient,
+        };
         let res: Response;
         if (fnName === 'bootstrap-first-admin') res = await edgeHandlers.bootstrap.handleRequest(req, deps);
         else if (fnName === 'staff-login') res = await edgeHandlers.staffLogin.handleRequest(req, deps);
@@ -2200,20 +2204,28 @@ describe('Phase 2 — End-to-End Supabase Remote Workflows, Offline Sync & Secur
 
   it('fails closed on rate-limit store error and hydrates fresh-device Parent Portal with frozen remote flags', async () => {
     const { checkRateLimit, consumeRateLimit } = await import('../supabase/functions/_shared/supabaseAdmin.ts');
-    const failingAdminClient = {
-      schema: () => ({
-        rpc: async () => ({ data: null, error: { message: 'PGRST106: schema gma_private not exposed' } }),
+    const failingPrivateClient = {
+      rpc: async () => ({ data: null, error: { message: 'Private database query failed.' } }),
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: null,
+              error: { message: 'Private database query failed.' },
+            }),
+          }),
+        }),
       }),
-    } as unknown as SupabaseClient;
+    } as unknown as Parameters<typeof consumeRateLimit>[0];
 
-    const rateRes = await consumeRateLimit(failingAdminClient, 'bucket-1', 'staff_login_ip', 5, 15);
+    const rateRes = await consumeRateLimit(failingPrivateClient, 'bucket-1', 'staff_login_ip', 5, 15);
     expect(rateRes).toEqual({
       blocked: true,
       attempts: 5,
       retryAfterMinutes: 15,
       unavailable: true,
     });
-    expect(await checkRateLimit(failingAdminClient, 'bucket-1')).toMatchObject({
+    expect(await checkRateLimit(failingPrivateClient, 'bucket-1')).toMatchObject({
       blocked: true,
       unavailable: true,
       retryAfterMinutes: 1,

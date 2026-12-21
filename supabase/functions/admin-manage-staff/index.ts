@@ -247,8 +247,9 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
 
   let adminClient;
   let anonClient;
+  let privateClient;
   try {
-    ({ adminClient, anonClient } = getSupabaseClients(deps));
+    ({ adminClient, anonClient, privateClient } = getSupabaseClients(deps));
   } catch {
     return jsonResponse({ success: false, error: 'Server configuration error.' }, 500, cors.headers);
   }
@@ -337,8 +338,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
       );
     }
 
-    const { data: dupUser } = await adminClient
-      .schema('gma_private')
+    const { data: dupUser } = await privateClient
       .from('staff_auth_identities')
       .select('staff_id')
       .eq('username', username)
@@ -401,8 +401,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
       );
     }
 
-    const { error: identErr } = await adminClient
-      .schema('gma_private')
+    const { error: identErr } = await privateClient
       .from('staff_auth_identities')
       .insert({
         staff_id: createdProfile.id,
@@ -428,7 +427,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
         parsedAllocations
       );
     } catch (allocErr: unknown) {
-      await adminClient.schema('gma_private').from('staff_auth_identities').delete().eq('staff_id', createdProfile.id);
+      await privateClient.from('staff_auth_identities').delete().eq('staff_id', createdProfile.id);
       await adminClient.from('staff_profiles').delete().eq('id', createdProfile.id);
       await adminClient.auth.admin.deleteUser(createdAuth.user.id);
       return jsonResponse(
@@ -539,8 +538,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     }
 
     if (nextUsername !== target.username) {
-      const { data: dupUser } = await adminClient
-        .schema('gma_private')
+      const { data: dupUser } = await privateClient
         .from('staff_auth_identities')
         .select('staff_id')
         .eq('username', nextUsername)
@@ -597,8 +595,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     }
 
     if (nextUsername !== target.username) {
-      const { error: identUpdErr } = await adminClient
-        .schema('gma_private')
+      const { error: identUpdErr } = await privateClient
         .from('staff_auth_identities')
         .update({ username: nextUsername, updated_at: new Date().toISOString() })
         .eq('staff_id', target.id);
@@ -642,8 +639,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
       });
 
       if (nextStatus === 'inactive' || nextRole !== target.role) {
-        await adminClient
-          .schema('gma_private')
+        await privateClient
           .rpc('revoke_auth_user_sessions', { p_auth_user_id: target.auth_user_id });
       }
     }
@@ -725,8 +721,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     }
 
     // Revoke existing sessions immediately after administrative password reset
-    await adminClient
-      .schema('gma_private')
+    await privateClient
       .rpc('revoke_auth_user_sessions', { p_auth_user_id: target.auth_user_id });
 
     await adminClient.from('audit_logs').insert({

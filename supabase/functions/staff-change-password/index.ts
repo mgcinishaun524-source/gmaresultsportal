@@ -23,8 +23,9 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
 
   let adminClient;
   let anonClient;
+  let privateClient;
   try {
-    ({ adminClient, anonClient } = getSupabaseClients(deps));
+    ({ adminClient, anonClient, privateClient } = getSupabaseClients(deps));
   } catch {
     return jsonResponse({ success: false, error: 'Server configuration error.' }, 500, cors.headers);
   }
@@ -56,7 +57,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
 
   const ip = extractClientIp(req);
   const bucketKey = await sha256Hex(`staff_pw_change:${actor.id}:${ip}`);
-  const rl = await checkRateLimit(adminClient, bucketKey);
+  const rl = await checkRateLimit(privateClient, bucketKey);
   if (rl.unavailable) {
     return jsonResponse(
       { success: false, error: 'Password change is temporarily unavailable. Please try again later.' },
@@ -108,8 +109,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     );
   }
 
-  const { data: identity } = await adminClient
-    .schema('gma_private')
+  const { data: identity } = await privateClient
     .from('staff_auth_identities')
     .select('internal_auth_email')
     .eq('staff_id', actor.id)
@@ -130,7 +130,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
   });
 
   if (verifyErr) {
-    await consumeRateLimit(adminClient, bucketKey, 'staff_password_change', 5, 15);
+    await consumeRateLimit(privateClient, bucketKey, 'staff_password_change', 5, 15);
     await adminClient.from('audit_logs').insert({
       school_id: actor.school_id,
       actor_staff_id: actor.id,
@@ -171,11 +171,10 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     );
   }
 
-  await clearRateLimit(adminClient, bucketKey);
+  await clearRateLimit(privateClient, bucketKey);
 
   // Revoke older sessions, then issue fresh session tokens for the caller
-  await adminClient
-    .schema('gma_private')
+  await privateClient
     .rpc('revoke_auth_user_sessions', { p_auth_user_id: userLookup.user.id });
 
   const { data: refreshedAuth } = await anonClient.auth.signInWithPassword({
