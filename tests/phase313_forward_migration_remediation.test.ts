@@ -82,6 +82,38 @@ describe('Phase 3.13 — Forward Migration Remediation', () => {
     expect(fnBody).toContain('FOR UPDATE');
   });
 
+  it('qualifies PIN verifier update predicates to avoid RETURNS TABLE ambiguity', () => {
+    const followupSql = readMigration(
+      '202612210002_parent_pin_verifier_update_qualification.sql'
+    );
+    const fnBody = extractFunctionBody(followupSql, 'gma_private.verify_learner_pin(');
+    expect(fnBody.match(/UPDATE gma_private\.learner_pin_credentials AS lpc/g)).toHaveLength(3);
+    expect(fnBody.match(/WHERE lpc\.learner_id = v_lrn\.id/g)).toHaveLength(4);
+    expect(fnBody).not.toMatch(/WHERE learner_id =/);
+    expect(followupSql).toContain('REVOKE ALL ON FUNCTION gma_private.verify_learner_pin(text, text)');
+    expect(followupSql).toContain('GRANT EXECUTE ON FUNCTION gma_private.verify_learner_pin(text, text)');
+    expect(followupSql).toContain('TO service_role');
+  });
+
+  it('limits authenticated academic-term updates to non-publication columns', () => {
+    const grantSql = readMigration(
+      '202612210003_restrict_academic_term_publication_updates.sql'
+    );
+    expect(grantSql).toContain(
+      'REVOKE UPDATE ON TABLE public.academic_terms FROM authenticated'
+    );
+    const grantedColumns = grantSql.match(
+      /GRANT UPDATE \(([\s\S]*?)\) ON TABLE public\.academic_terms TO authenticated/
+    )?.[1];
+    expect(grantedColumns).toBeDefined();
+    expect(grantedColumns).toContain('academic_year_id');
+    expect(grantedColumns).toContain('name');
+    expect(grantedColumns).toContain('is_current');
+    expect(grantedColumns).not.toContain('results_published');
+    expect(grantedColumns).not.toContain('published_at');
+    expect(grantedColumns).not.toContain('published_by_staff_id');
+  });
+
   it('preserves generic authentication errors in verify_learner_pin', () => {
     const fnBody = extractFunctionBody(forwardSql, 'gma_private.verify_learner_pin(');
     expect(fnBody).toContain("'Invalid Student ID or PIN.'");
