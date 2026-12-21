@@ -1,0 +1,821 @@
+# GROWING MINDS ACADEMY RESULTS PORTAL
+# STAGE 3 — AI INTELLIGENCE LAYER
+## VERSION 2.7-AI: ADVERSARIAL SECURITY REMEDIATION & ARCHITECTURAL RECONSTRUCTION
+
+**Document Version:** 2.7-AI  
+**Supersedes:** Version 2.6-AI  
+**Stage:** Stage 3 — Database Architecture  
+**Review Type:** Independent Adversarial Security, Integrity and Relational Audit  
+**Priority:** URGENT — SCHOOL DELIVERY DEADLINE: 25 NOVEMBER 2026  
+**School Closing / Presentation Date:** 1 DECEMBER 2026  
+**Implementation Status:** NOT AUTHORISED  
+**Database Provisioning:** NOT AUTHORISED  
+**Migrations:** NOT AUTHORISED  
+**AI Provider Activation:** NOT AUTHORISED  
+
+---
+
+# 1. YOUR ASSIGNMENT
+
+You are acting as a principal PostgreSQL security architect, database engineer, application security auditor, financial controls specialist and independent technical reviewer.
+
+Your assignment is to reconstruct the Growing Minds Academy Results Portal AI Intelligence Layer architecture.
+
+You are NOT being asked to implement the application.
+
+You are NOT being asked to write frontend code.
+
+You are NOT being asked to connect an AI provider.
+
+You are NOT being asked to provision a database.
+
+You are NOT being asked to create production migrations.
+
+You are being asked to produce a technically complete, internally consistent, adversarially reviewed database architecture that can undergo independent governance approval.
+
+Version 2.6-AI was independently reviewed and rejected.
+
+The previous document claimed conditional approval and zero critical defects. Those claims were incorrect.
+
+**You must not preserve a defective design simply because it appeared in an earlier version.**
+
+Reconstruct the affected components where necessary. Do not disguise structural problems with superficial SQL changes.
+
+The eight critical findings below are mandatory remediation requirements. Every one must be demonstrably resolved in the new architecture.
+
+---
+
+# 2. NON-NEGOTIABLE ARCHITECTURAL PRINCIPLES
+
+The AI subsystem must remain optional.
+
+The core academic results portal must operate independently if:
+- The AI provider is unavailable.
+- AI quotas are exhausted.
+- The AI service is disabled.
+- A provider request times out.
+- The school elects not to use AI.
+
+AI must never become a dependency for:
+- Mark entry.
+- Mark calculations.
+- Result moderation.
+- Headteacher approval.
+- Result publication.
+- Parent access to published results.
+- Academic record integrity.
+
+AI-generated content must never automatically modify academic records.
+
+All academic applications must follow explicit authorisation, validation, approval and audit procedures.
+
+The database must enforce security. Frontend restrictions and API-level promises are not sufficient.
+
+The architecture must support PostgreSQL 16+ and must explicitly document any Supabase-specific assumptions.
+
+---
+
+# 3. MANDATORY CRITICAL REMEDIATION
+
+## CRITICAL-01 — Eliminate Forged Session Identity
+
+Version 2.6-AI used:
+
+`pg_temp.app_session_context`
+
+The identity accessor functions trusted values stored in this temporary table.
+
+This is not an acceptable security boundary.
+
+PostgreSQL temporary-table privileges and caller-created temporary objects make the previous identity mechanism vulnerable to spoofing.
+
+You must:
+
+1. Remove caller-accessible temporary tables as the authority for authenticated identity.
+2. Design a non-forgeable, database-verifiable identity context.
+3. Ensure identity is established only through a trusted authentication/session-validation procedure.
+4. Bind the identity to the authenticated database session or transaction.
+5. Prevent callers from changing school ID, user ID or role through arbitrary SQL.
+6. Define how connection pooling and transaction pooling affect the identity mechanism.
+7. Define session expiry, revocation and invalidation.
+8. Ensure SECURITY DEFINER functions cannot be exploited through unsafe search paths or object shadowing.
+9. Explicitly document database privileges required for identity establishment.
+10. Explain how background workers establish their own trusted identity.
+
+**Mandatory adversarial tests:**
+- Attempt to create a forged temporary identity table before authentication.
+- Attempt to create a forged temporary identity table after authentication.
+- Attempt to change the school ID.
+- Attempt to change the user ID.
+- Attempt to change the role.
+- Attempt to invoke identity accessors without an authenticated context.
+- Attempt identity reuse across pooled connections.
+- Attempt to reuse an expired or revoked session.
+
+All must produce the expected secure outcome.
+
+Do not simply rename the temporary table.
+
+## CRITICAL-02 — Resolve RLS and Privileged Procedure Conflicts
+
+Version 2.6-AI enabled and forced Row-Level Security across ten AI tables.
+
+However, several privileged procedures could not perform their required operations under those policies.
+
+Examples:
+- Quota functions needed INSERT and UPDATE access where only SELECT policies existed.
+- Reservation reconciliation needed to update reservation records.
+- Teacher artifact lifecycle procedures needed UPDATE permissions not granted by teacher policies.
+- FORCE ROW LEVEL SECURITY also affected the table owner.
+
+You must reconstruct the privilege and execution model.
+
+Requirements:
+
+1. Define ownership of every AI table.
+2. Define ownership of every SECURITY DEFINER function.
+3. Define API role permissions.
+4. Define maintenance worker permissions.
+5. Define RLS policies for every table.
+6. Define which operations are allowed directly and which are procedure-only.
+7. Explain how privileged functions execute safely under FORCE ROW LEVEL SECURITY.
+8. Prevent privilege escalation through function execution.
+9. Ensure all SECURITY DEFINER functions have explicit safe search paths.
+10. Revoke unnecessary PUBLIC execution privileges.
+11. Document grants, revokes and role memberships.
+12. Ensure cross-school data isolation remains enforced even through privileged procedures.
+
+Do not solve this by blindly disabling FORCE ROW LEVEL SECURITY.
+
+Provide an operation-by-operation permissions matrix.
+
+Every SQL procedure must be compatible with the actual RLS and privilege model you specify.
+
+## CRITICAL-03 — Prevent Direct Artifact Lifecycle Manipulation
+
+Version 2.6-AI allowed API-level UPDATE access to generated artifacts.
+
+The previous trigger did not adequately protect lifecycle fields.
+
+The following fields must not be directly manipulated by callers:
+
+- status
+- approved_by_user_id
+- approved_at
+- applied_at
+- current_active_revision_id
+- applied_subject_result_id
+- applied_terminal_comment_id
+
+Requirements:
+
+1. Revoke direct API UPDATE access to lifecycle-controlled artifact fields.
+2. Use controlled database procedures for lifecycle transitions.
+3. Enforce valid state transitions.
+4. Enforce actor permissions for every transition.
+5. Prevent approval by unauthorised users.
+6. Prevent application before approval.
+7. Prevent duplicate approval.
+8. Prevent modification after application except through an explicitly authorised correction or supersession workflow.
+9. Protect approval and application metadata.
+10. Preserve an immutable audit trail.
+
+Define the complete lifecycle state machine.
+
+At minimum, explicitly address:
+
+- draft
+- submitted_for_review
+- reviewed
+- approved
+- rejected
+- applied
+- expired
+- superseded
+- cancelled
+
+If a different state model is technically necessary, explain why.
+
+**Mandatory tests:**
+- Admin attempts direct status UPDATE.
+- Admin attempts direct approval metadata UPDATE.
+- Teacher attempts direct approval.
+- API attempts direct application metadata modification.
+- Invalid lifecycle transition.
+- Repeated approval.
+- Application before approval.
+
+Administrative authority does not mean permission to bypass database-enforced lifecycle controls.
+
+## CRITICAL-04 — Reconstruct Financial Quota and Cost Controls
+
+Version 2.6-AI trusted caller-supplied:
+
+- estimated tokens
+- estimated cost
+- actual tokens
+- actual cost
+
+This creates a serious financial integrity weakness.
+
+A malicious caller could reserve one token and zero cost, then submit a much larger request.
+
+You must design a trusted financial control architecture.
+
+Requirements:
+
+1. The API caller must not determine authoritative token pricing.
+2. Token estimates must be derived from trusted server-side policy.
+3. Provider pricing must be versioned and auditable.
+4. Model selection must be controlled by trusted configuration.
+5. Maximum input and output token limits must be enforced.
+6. Request size must be capped before provider execution.
+7. School and user budgets must be checked atomically.
+8. Concurrency limits must be enforced atomically.
+9. Reservation and reconciliation must be idempotent.
+10. Actual usage must be obtained from a trusted provider response or independently verified billing source.
+11. The caller must not be allowed to fabricate actual usage.
+12. Over-budget provider charges must be recorded rather than discarded.
+13. Financial uncertainty must be represented explicitly.
+14. Monetary precision must be sufficient for accurate reconciliation.
+15. Pricing changes must not rewrite historical financial records.
+
+Provide:
+- Pricing schema.
+- Reservation schema.
+- Usage ledger design.
+- Settlement procedure.
+- Overrun procedure.
+- Budget enforcement.
+- Concurrency handling.
+- Failed request handling.
+- Financial reconciliation.
+- Audit requirements.
+
+Do not treat a caller's reported token count as verified provider usage.
+
+## CRITICAL-05 — Rebuild Reservation Recovery Around Provider Execution State
+
+Version 2.6-AI released reservations after expiry without establishing whether the provider had executed or charged for the request.
+
+A timeout does not prove that a provider did not execute.
+
+You must implement a provider-aware recovery architecture.
+
+Explicitly distinguish:
+
+- reserved
+- submitted
+- processing
+- succeeded
+- failed
+- uncertain
+- settled
+- expired
+
+Requirements:
+
+1. Never release financial exposure merely because a timer expired.
+2. Track provider request identifiers where available.
+3. Track submission attempts.
+4. Track provider execution status.
+5. Preserve uncertain financial exposure.
+6. Reconcile provider execution status before releasing reservations.
+7. Define how provider status queries are performed.
+8. Define handling when the provider does not support status queries.
+9. Prevent duplicate provider submissions during recovery.
+10. Ensure recovery is idempotent.
+11. Ensure concurrent workers cannot settle or release the same reservation twice.
+12. Define manual reconciliation for unresolved financial uncertainty.
+
+A reservation may only be safely released when the architecture has sufficient evidence that no provider charge or execution remains outstanding.
+
+Provide executable SQL and a recovery decision table.
+
+## CRITICAL-06 — Enforce Academic Record Integrity During AI Application
+
+AI-generated artifacts must never be applied to the wrong academic record.
+
+Version 2.6-AI did not fully validate class, academic year, historical enrollment, teacher assignment and comment authority.
+
+Reconstruct the application procedures.
+
+For subject-result application, validate:
+
+1. School ID.
+2. Learner ID.
+3. Target result ID.
+4. Target class ID.
+5. Artifact target class ID.
+6. Historical learner enrollment for the relevant academic term.
+7. Subject ID.
+8. Academic year.
+9. Academic term.
+10. Teacher assignment for the relevant class, subject and term.
+11. Artifact category.
+12. Artifact creator authority.
+13. Approval authority.
+14. Target result publication status.
+15. Existing result state.
+16. Application uniqueness.
+
+Do not rely only on `learners.current_class_id`.
+
+Use historical enrollment records.
+
+For terminal comments, explicitly validate:
+
+- Class teacher authority.
+- Headteacher authority.
+- School membership.
+- Learner membership.
+- Relevant academic term.
+- Correct comment category.
+- Artifact approval.
+- Publication state.
+- Existing comment state.
+
+A teacher must not apply a headteacher comment.
+
+A teacher must not apply a class-teacher comment for a class they are not authorised to represent.
+
+Published academic records must not be silently modified.
+
+All AI applications must go through an explicit controlled procedure.
+
+## CRITICAL-07 — Enforce the Complete Audit Correlation Chain
+
+Version 2.6-AI had incomplete relational constraints.
+
+A foreign key linking school ID and reservation ID alone does not guarantee that the user and request correlation identifiers match.
+
+You must enforce the complete relationship between:
+
+- School.
+- Authenticated user.
+- Quota reservation.
+- Request correlation ID.
+- Provider request.
+- AI interaction log.
+- Generated artifact.
+- Artifact creator.
+- Artifact revisions.
+- Target academic records.
+
+Requirements:
+
+1. Use composite unique constraints where needed.
+2. Use composite foreign keys to enforce tenant consistency.
+3. Ensure interaction-log user matches reservation user.
+4. Ensure interaction-log correlation ID matches reservation correlation ID.
+5. Ensure artifact creator matches the originating authorised interaction.
+6. Ensure revision author matches the authorised actor.
+7. Implement actual academic record foreign keys.
+8. Do not claim a foreign key exists unless it appears in executable SQL.
+9. Ensure audit records cannot be silently rewritten or deleted by API callers.
+10. Explain retention and archival controls.
+
+Provide a relationship matrix showing each relationship, its constraint and its security purpose.
+
+## CRITICAL-08 — Reconstruct Artifact Revision Governance
+
+Version 2.6-AI allowed direct API INSERT into artifact revisions.
+
+This did not adequately enforce authorship, state, sequence, assignment or transition validity.
+
+Requirements:
+
+1. Revoke direct API INSERT into artifact revisions.
+2. Create controlled revision procedures.
+3. Validate the authenticated author.
+4. Validate the author's role.
+5. Validate school membership.
+6. Validate class/subject assignment where applicable.
+7. Validate artifact lifecycle state.
+8. Enforce sequential revision numbers.
+9. Prevent duplicate revision numbers.
+10. Validate revision transition events.
+11. Preserve prior revisions immutably.
+12. Prevent unauthorised revision deletion or modification.
+13. Ensure application creates the correct application revision.
+14. Update `current_active_revision_id` consistently.
+15. Prevent concurrent revision conflicts.
+
+Provide the complete revision lifecycle and SQL.
+
+---
+
+# 4. HIGH-SEVERITY REMEDIATION REQUIREMENTS
+
+All ten findings below must also be resolved.
+
+### H-01 — Complete artifact permissions
+Define and enforce permissions for draft, submission, review, rejection, resubmission and application. Validate actor identity and assignment.
+
+### H-02 — Explicit approval authority
+A `headteacher_comment` must require headteacher approval. Define approval authority for every artifact category.
+
+### H-03 — Complete resubmission lifecycle
+Define how rejected artifacts are resubmitted. Populate and enforce `resubmitted_from_artifact_id` or replace it with a better relational model. Preserve the rejection and resubmission history.
+
+### H-04 — Expiry enforcement
+Implement expiry processing. Expired artifacts must not be applied. Define how expiry interacts with approved artifacts and pending review.
+
+### H-05 — Application uniqueness
+Create database constraints preventing duplicate applications and conflicting applications to the same academic target.
+
+### H-06 — Actual academic record foreign keys
+Implement the academic relationships described in the architecture. An ERD relationship without a SQL constraint is not implemented.
+
+### H-07 — Trusted worker identity
+Define worker authentication, permissions, RLS compatibility, execution context and audit identity for maintenance and recovery workers.
+
+### H-08 — Core dependency privileges
+Document and implement the required permissions for schools, users, sessions, learners, classes, subjects, academic years, terms, staff assignments, subject results and terminal comments.
+
+### H-09 — Existing role hardening
+Do not assume `CREATE ROLE IF NOT EXISTS` is sufficient. Inspect and explicitly remediate dangerous existing role attributes, memberships, ownership and privileges.
+
+### H-10 — Provider privacy and compliance
+Do not claim Zero Data Retention, provider retention guarantees, cross-border compliance or legal compliance without authoritative evidence.
+
+Document:
+- Data minimisation.
+- Personally identifiable information handling.
+- Provider data-sharing boundaries.
+- Retention.
+- Deletion.
+- Encryption.
+- Cross-border processing considerations.
+- School authorisation.
+- Incident response.
+- Provider-specific limitations.
+
+Mark every unverified provider or legal claim as UNVERIFIED.
+
+---
+
+# 5. ADDITIONAL ARCHITECTURAL REQUIREMENTS
+
+You must also resolve the following inconsistencies:
+
+1. The application procedure must update `current_active_revision_id` to the correct application revision.
+2. Application and revision creation must occur atomically.
+3. A failed application must not leave a partially updated academic record.
+4. A successful application must create a traceable relationship between the artifact and academic target.
+5. A result or comment must never be modified directly by an AI provider.
+6. AI-generated suggestions must be distinguishable from teacher-authored content.
+7. Define whether the teacher can edit AI-generated text before submission.
+8. Define whether a rejected artifact can be edited or must be superseded.
+9. Define how cancelled requests affect quota reservations.
+10. Define how provider outages affect pending artifacts.
+11. Define how AI-generated personal data is minimised.
+12. Define how deleted or deactivated staff accounts affect historical artifact ownership.
+13. Define how school-level AI disablement behaves.
+14. Define how model and prompt versions are retained for audit.
+15. Define how a provider/model change affects existing pending requests.
+
+---
+
+# 6. DATABASE RECONSTRUCTION REQUIREMENTS
+
+Retain the ten-table concept only if it remains technically appropriate. You are allowed to add, split, merge or redesign tables when necessary.
+
+The previous AI architecture included:
+
+1. ai_provider_configurations
+2. ai_usage_policies
+3. ai_usage_tracking_school_monthly
+4. ai_usage_tracking_school_daily
+5. ai_usage_tracking_user_monthly
+6. ai_usage_tracking_user_daily
+7. ai_quota_reservations
+8. ai_interaction_logs
+9. ai_generated_artifacts
+10. ai_artifact_revisions
+
+Do not preserve these tables merely to maintain the previous table count.
+
+If a ledger-based design, provider execution table, settlement table, pricing history table or other structure is needed, include it and justify it.
+
+For every table provide:
+
+- Purpose.
+- Primary key.
+- Foreign keys.
+- Unique constraints.
+- Check constraints.
+- Required indexes.
+- Tenant isolation requirements.
+- RLS policy.
+- Ownership.
+- API privileges.
+- Immutable fields.
+- Retention requirements.
+
+All SQL must be internally consistent and executable in the documented creation order.
+
+No pseudocode in place of security-critical SQL.
+
+No missing functions.
+
+No references to nonexistent columns.
+
+No triggers that depend on undefined functions.
+
+No foreign keys described in prose but missing from SQL.
+
+No policies that conflict with required procedure operations.
+
+No grants that contradict the documented permission model.
+
+---
+
+# 7. REQUIRED SQL DELIVERABLES
+
+Provide a complete SQL architecture package, separated into ordered sections:
+
+A. Role and privilege hardening.
+
+B. Identity and trusted session context.
+
+C. Core dependency contracts.
+
+D. AI schema and table creation.
+
+E. Constraints and indexes.
+
+F. RLS enablement and policies.
+
+G. SECURITY DEFINER function creation.
+
+H. Quota reservation and financial settlement procedures.
+
+I. Provider execution tracking and recovery procedures.
+
+J. Artifact lifecycle procedures.
+
+K. Revision governance procedures.
+
+L. Academic application procedures.
+
+M. Expiry and maintenance worker procedures.
+
+N. Audit integrity controls.
+
+O. Grants and revokes.
+
+P. Verification queries.
+
+The SQL must be complete enough for a qualified database engineer to review without inventing missing components.
+
+Do not execute the SQL.
+
+Do not connect to a database.
+
+Do not create migrations.
+
+This is an architecture specification only.
+
+---
+
+# 8. MANDATORY ADVERSARIAL TEST SUITE
+
+Version 2.6-AI described 22 tests, but none had been executed.
+
+The new version must include a test suite that covers all existing tests and the following additional attacks.
+
+### Identity and session security
+- Forged temporary identity context.
+- Identity manipulation before authentication.
+- Identity manipulation after authentication.
+- Expired session.
+- Revoked session.
+- Cross-school session reuse.
+- Connection-pool identity leakage.
+
+### RLS and privilege enforcement
+- Direct quota table INSERT.
+- Direct quota table UPDATE.
+- Direct artifact lifecycle UPDATE.
+- Direct approval metadata UPDATE.
+- Direct revision INSERT.
+- Cross-school SELECT.
+- Cross-school INSERT.
+- Cross-school UPDATE.
+- Unauthorised worker execution.
+- Privileged function abuse.
+
+### Financial security
+- Under-reservation using fabricated token estimates.
+- Zero-cost reservation attempt.
+- Provider usage exceeding reservation.
+- Fabricated actual usage during reconciliation.
+- Duplicate settlement.
+- Concurrent reservation race.
+- Provider timeout followed by recovery.
+- Provider charge after apparent timeout.
+- Recovery while provider status is unknown.
+- Worker recovery under FORCE RLS.
+
+### Artifact lifecycle
+- Invalid lifecycle transition.
+- Teacher self-approval.
+- Unauthorised headteacher approval.
+- Direct admin status manipulation.
+- Duplicate approval.
+- Unauthorised rejection.
+- Rejected artifact resubmission.
+- Expired artifact application.
+- Duplicate application.
+- Concurrent revision creation.
+- Revision number manipulation.
+- Revision deletion attempt.
+
+### Academic integrity
+- Wrong school.
+- Wrong learner.
+- Wrong class.
+- Wrong subject.
+- Wrong academic year.
+- Wrong academic term.
+- Historical enrollment mismatch.
+- Subject-result class mismatch.
+- Unassigned teacher.
+- Teacher applying a headteacher comment.
+- Teacher applying a class comment for another teacher's class.
+- Application to a published record.
+- Duplicate academic application.
+- Application to an unauthorised target record.
+
+### Audit integrity
+- Reservation/log correlation mismatch.
+- Reservation/log user mismatch.
+- Artifact creator/log user mismatch.
+- Revision author mismatch.
+- Cross-school audit reference.
+- Attempt to modify immutable audit history.
+
+For every test include:
+
+1. Test ID.
+2. Security objective.
+3. Required fixture.
+4. Exact SQL or test procedure.
+5. Expected result.
+6. Actual execution status.
+7. Evidence required.
+8. Pass/fail criteria.
+
+**Do not report tests as passed unless they were actually executed against a working PostgreSQL environment.**
+
+If no database environment is available, mark them NOT EXECUTED.
+
+A written test plan is not execution evidence.
+
+---
+
+# 9. REQUIRED DOCUMENT STRUCTURE
+
+Produce Version 2.7-AI in this exact order:
+
+1. Document control and governance status.
+2. Executive summary.
+3. Version 2.6-AI defect disposition.
+4. Architectural principles.
+5. Threat model.
+6. Identity and authentication architecture.
+7. Roles and privilege model.
+8. RLS architecture.
+9. Database schema.
+10. Relational integrity and dependency contracts.
+11. Quota and financial controls.
+12. Provider execution and recovery.
+13. Artifact lifecycle state machine.
+14. Revision governance.
+15. Academic application architecture.
+16. Audit and traceability.
+17. Privacy and provider compliance.
+18. Complete ordered SQL package.
+19. Permissions matrix.
+20. Lifecycle transition matrix.
+21. Provider recovery decision table.
+22. Adversarial test suite.
+23. Verification queries.
+24. Residual risks.
+25. Version 2.6-AI to 2.7-AI defect disposition matrix.
+26. Independent governance assessment.
+27. Final approval recommendation.
+
+---
+
+# 10. STRICT QUALITY CONTROL
+
+Before presenting the document, conduct a self-audit.
+
+Check:
+
+- Every referenced table exists.
+- Every referenced column exists.
+- Every foreign key points to an existing unique or primary key.
+- Every function has a defined owner and execution privilege.
+- Every SECURITY DEFINER function has a safe search path.
+- Every RLS policy is compatible with actual operations.
+- Every API grant is consistent with the intended state machine.
+- Every worker has a defined identity.
+- Every academic reference is tenant-consistent.
+- Every financial operation is concurrency-safe.
+- Every provider uncertainty state preserves financial exposure.
+- Every lifecycle transition is authorised.
+- Every application is atomic.
+- Every audit correlation is relationally enforced.
+- Every claimed SQL constraint actually exists in the SQL.
+- Every test's expected result matches the actual architecture.
+
+If any check fails, correct the architecture before presenting it.
+
+Do not hide unresolved problems in a limitations section and then recommend approval.
+
+---
+
+# 11. GOVERNANCE RULES
+
+The following statuses are separate and must never be confused:
+
+**Architecture specification complete:** Documentation and SQL are sufficiently complete for review.
+
+**Architecture approved:** An independent governance review has accepted the architecture.
+
+**Implementation authorised:** The project owner has explicitly authorised implementation.
+
+**Database provisioned:** A database has actually been created and configured.
+
+**Migrations executed:** SQL migrations have actually been run.
+
+**Provider activated:** An AI provider has actually been configured and authorised.
+
+One status does not automatically grant another.
+
+The deadline does not override security requirements.
+
+You must not issue yourself approval.
+
+You must not label the architecture APPROVED merely because you generated it.
+
+Your final recommendation must be one of:
+
+- NOT APPROVED
+- CONDITIONALLY APPROVED — with explicitly listed conditions
+- READY FOR INDEPENDENT GOVERNANCE REVIEW
+
+Only an independent reviewer can grant final architecture approval.
+
+For this task, the most appropriate outcome is READY FOR INDEPENDENT GOVERNANCE REVIEW if all requirements are met and no known critical defects remain. Otherwise, return NOT APPROVED.
+
+---
+
+# 12. DEADLINE AND DELIVERY PRIORITY
+
+The target is to have the Growing Minds Academy Results Portal ready for school use before **25 November 2026**, ahead of the school's closing date on **1 December 2026**.
+
+This is a high-priority delivery.
+
+However, do not claim that this deadline makes incomplete architecture safe.
+
+Prioritise:
+1. Correctness.
+2. Security.
+3. Academic record integrity.
+4. Operational reliability.
+5. Reviewability.
+6. Delivery efficiency.
+
+Keep the AI subsystem isolated and optional so that it does not delay the core results portal unnecessarily.
+
+If the AI architecture cannot be safely approved in time, explicitly recommend deferring AI activation while preserving the independently operational core academic portal.
+
+Do not compromise the core results portal to force AI functionality into the deadline.
+
+---
+
+# 13. FINAL INSTRUCTION
+
+Now reconstruct the complete **GROWING MINDS ACADEMY RESULTS PORTAL — VERSION 2.7-AI: ADVERSARIAL SECURITY REMEDIATION & ARCHITECTURAL RECONSTRUCTION**.
+
+Do not give me a short summary.
+
+Do not simply list recommendations.
+
+Do not return a cosmetic patch report.
+
+Produce the actual revised architecture, relational design, complete SQL, permission matrices, state machines, recovery logic and adversarial tests.
+
+Be technically honest.
+
+If you cannot prove a security property, state that it remains unproven.
+
+If you cannot execute a test, mark it NOT EXECUTED.
+
+If a design decision is uncertain, identify the exact uncertainty rather than inventing an answer.
+
+**The objective is not to produce a document that looks approved. The objective is to produce an architecture that deserves approval.**

@@ -1,0 +1,6 @@
+{
+  "name": "Growing Minds Academy — Results Portal",
+  "description": "Official Results Management and Report Card Portal for Growing Minds Academy. Providing comprehensive results workflows for Parents, Learners, Teachers, Headteachers, and Administrators.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
