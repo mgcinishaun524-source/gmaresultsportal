@@ -981,6 +981,16 @@ export class PortalService implements PortalDataBoundary {
       return { success: false, error: errMsg };
     }
 
+    if (typeof data.parentToken !== 'string' || !data.parentToken) {
+      this.parentToken = null;
+      return {
+        success: false,
+        error: 'PIN changed, but a refreshed parent session was not returned. Please sign in again.',
+      };
+    }
+
+    this.parentToken = data.parentToken;
+
     if (this.currentSession?.role === 'parent') {
       this.setSession({
         ...this.currentSession,

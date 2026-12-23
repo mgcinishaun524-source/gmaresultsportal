@@ -72,16 +72,9 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
   }
 
   const clientIp = extractClientIp(req);
-  if (clientIp === 'unknown') {
-    return jsonResponse(
-      { success: false, error: 'Trusted client IP is unavailable; administrator bootstrap cannot proceed.' },
-      503,
-      cors.headers
-    );
-  }
-
-  const ipHash = await sha256Hex(`bootstrap:${clientIp}`);
-  const rl = await checkRateLimit(privateClient, ipHash);
+  const rateLimitIdentity = clientIp === 'unknown' ? 'global' : clientIp;
+  const rateLimitBucketKey = await sha256Hex(`bootstrap:${rateLimitIdentity}`);
+  const rl = await checkRateLimit(privateClient, rateLimitBucketKey);
   if (rl.unavailable) {
     return jsonResponse(
       { success: false, error: 'Administrator setup is temporarily unavailable. Please try again later.' },
@@ -102,7 +95,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
 
   const suppliedToken = (req.headers.get('x-gma-bootstrap-token') || '').trim();
   if (!(await timingSafeEqualStrings(suppliedToken, bootstrapSecret))) {
-    await consumeRateLimit(privateClient, ipHash, 'bootstrap', 5, 30);
+    await consumeRateLimit(privateClient, rateLimitBucketKey, 'bootstrap', 5, 30);
     return jsonResponse(
       { success: false, error: 'Invalid one-time bootstrap authorization secret.' },
       403,
@@ -110,7 +103,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     );
   }
 
-  await clearRateLimit(privateClient, ipHash);
+  await clearRateLimit(privateClient, rateLimitBucketKey);
 
   // Verify system has NOT already been bootstrapped
   const { data: existingLock } = await privateClient

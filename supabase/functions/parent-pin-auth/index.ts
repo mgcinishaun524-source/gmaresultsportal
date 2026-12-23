@@ -1,6 +1,7 @@
 import { buildCorsHeaders, jsonResponse } from '../_shared/cors.ts';
 import {
   checkRateLimit,
+  checkRateLimits,
   clearRateLimit,
   changeLearnerPinWithTimeout,
   consumeRateLimit,
@@ -73,10 +74,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
       sha256Hex(`parent_pin_student:${studentId}`),
     ]);
 
-    const [ipRl, studentRl] = await Promise.all([
-      checkRateLimit(privateClient, ipBucketKey),
-      checkRateLimit(privateClient, studentBucketKey),
-    ]);
+    const [ipRl, studentRl] = await checkRateLimits(privateClient, [ipBucketKey, studentBucketKey]);
 
     if (ipRl.unavailable || studentRl.unavailable) {
       return jsonResponse(
@@ -307,7 +305,23 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
       );
     }
 
-    return jsonResponse({ success: true }, 200, cors.headers);
+    let refreshedParentToken: string;
+    try {
+      refreshedParentToken = await signParentSessionToken({
+        learnerId: lrn.id,
+        schoolId: lrn.school_id,
+        studentId: lrn.student_id,
+        pinSessionVersion: changeResult.pinSessionVersion,
+      });
+    } catch {
+      return jsonResponse(
+        { success: false, error: 'PIN changed, but the parent session could not be refreshed. Please sign in again.' },
+        503,
+        cors.headers
+      );
+    }
+
+    return jsonResponse({ success: true, parentToken: refreshedParentToken }, 200, cors.headers);
   }
 
   if (action === 'get_published_report') {

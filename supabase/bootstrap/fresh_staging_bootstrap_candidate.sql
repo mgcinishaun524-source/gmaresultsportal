@@ -2,7 +2,7 @@
 -- Intended only for a confirmed empty, dedicated staging database.
 -- Do not use on production or any database containing data. Do not run until
 -- the schema/security review is complete and the operator explicitly approves.
--- Consolidates the unchanged baseline and its four dependent forward migrations
+-- Consolidates the unchanged baseline and its five dependent forward migrations
 -- atomically so the final definitions include the Phase 3.13 corrections.
 -- Source files (in order):
 --   supabase/migrations/202611230001_gma_production_core_v2.sql
@@ -10,6 +10,7 @@
 --   supabase/migrations/202612210001_forward_migration_remediation.sql
 --   supabase/migrations/202612210002_parent_pin_verifier_update_qualification.sql
 --   supabase/migrations/202612210003_restrict_academic_term_publication_updates.sql
+--   supabase/migrations/202612210004_staff_profile_governance_guard.sql
 -- This file is outside supabase/migrations and is not auto-discovered by db push.
 -- After separately approved execution, reconcile the source versions in
 -- migration history before any later db push; never run db push before that.
@@ -3495,5 +3496,55 @@ GRANT UPDATE (
 ) ON TABLE public.academic_terms TO authenticated;
 
 -- END SOURCE: 202612210003_restrict_academic_term_publication_updates.sql
+
+-- BEGIN SOURCE: 202612210004_staff_profile_governance_guard.sql
+
+CREATE OR REPLACE FUNCTION public.gma_guard_staff_profile_mutations()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_remaining_admins integer;
+  v_request_role text := COALESCE(auth.role(), session_user::text);
+BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.school_id IS DISTINCT FROM OLD.school_id
+       OR NEW.auth_user_id IS DISTINCT FROM OLD.auth_user_id THEN
+      IF v_request_role NOT IN ('service_role', 'postgres', 'supabase_admin') THEN
+        RAISE EXCEPTION 'Protected staff identity bindings can only be modified by server governance functions.';
+      END IF;
+    END IF;
+
+    IF (NEW.role IS DISTINCT FROM OLD.role
+        OR NEW.status IS DISTINCT FROM OLD.status
+        OR NEW.username IS DISTINCT FROM OLD.username)
+       AND v_request_role NOT IN ('service_role', 'postgres', 'supabase_admin') THEN
+      RAISE EXCEPTION 'Role, status, and username updates require an authenticated System Administrator governance Edge Function.';
+    END IF;
+
+    IF OLD.role = 'admin' AND OLD.status = 'active'
+       AND (NEW.role <> 'admin' OR NEW.status <> 'active') THEN
+      PERFORM pg_advisory_xact_lock(hashtext(OLD.school_id::text));
+
+      SELECT count(*) INTO v_remaining_admins
+      FROM public.staff_profiles
+      WHERE school_id = OLD.school_id
+        AND role = 'admin'
+        AND status = 'active'
+        AND id <> OLD.id;
+
+      IF v_remaining_admins < 1 THEN
+        RAISE EXCEPTION 'Cannot deactivate or demote the last active System Administrator.';
+      END IF;
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+-- END SOURCE: 202612210004_staff_profile_governance_guard.sql
 
 COMMIT;

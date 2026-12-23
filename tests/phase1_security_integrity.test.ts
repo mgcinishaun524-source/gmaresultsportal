@@ -2,7 +2,11 @@ import { describe, it, expect, beforeAll, beforeEach } from 'bun:test';
 import { plugin } from 'bun';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createPrivateSchemaClient, executeAsServiceRole } from '../supabase/functions/_shared/privateDb.ts';
+import {
+  createPrivateSchemaClient,
+  ensurePostgresSslMode,
+  executeAsServiceRole,
+} from '../supabase/functions/_shared/privateDb.ts';
 
 // Resolve Deno esm.sh @supabase/supabase-js import to local npm @supabase/supabase-js for Bun tests
 plugin({
@@ -576,6 +580,27 @@ describe('1. V2.1 SQL Migration & Rollback Structural Verification', () => {
     path.resolve(process.cwd(), 'supabase/migrations/202611230001_gma_production_core_v2.down.sql'),
     'utf8'
   );
+  const staffProfileGuardMigration = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase/migrations/202612210004_staff_profile_governance_guard.sql'),
+    'utf8'
+  );
+  const freshStagingCandidate = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase/bootstrap/fresh_staging_bootstrap_candidate.sql'),
+    'utf8'
+  );
+
+  it('uses the verified caller role in the staff-profile guard and includes the fix in fresh staging bootstrap', () => {
+    expect(staffProfileGuardMigration).toContain('COALESCE(auth.role(), session_user::text)');
+    expect(staffProfileGuardMigration).not.toContain('pg_catalog.current_user');
+    expect(staffProfileGuardMigration).toContain(
+      "v_request_role NOT IN ('service_role', 'postgres', 'supabase_admin')"
+    );
+    expect(staffProfileGuardMigration).toContain('pg_advisory_xact_lock');
+    expect(freshStagingCandidate).toContain(
+      '-- BEGIN SOURCE: 202612210004_staff_profile_governance_guard.sql'
+    );
+    expect(freshStagingCandidate).toContain('COALESCE(auth.role(), session_user::text)');
+  });
 
   it('installs pgcrypto in dedicated extensions schema and places extensions on PIN search_path', () => {
     expect(migrationSql).toContain('CREATE SCHEMA IF NOT EXISTS extensions;');
@@ -797,6 +822,18 @@ describe('1. V2.1 SQL Migration & Rollback Structural Verification', () => {
 });
 
 describe('Private schema PostgreSQL adapter', () => {
+  it('forces sslmode=require while preserving encoded credentials and other options', () => {
+    const connectionString =
+      'postgresql://postgres.projectref:p%40ss%3Aword@pooler.example:6543/postgres?application_name=gma&sslmode=prefer';
+
+    const securedConnectionString = ensurePostgresSslMode(connectionString);
+    const parsed = new URL(securedConnectionString);
+
+    expect(parsed.searchParams.get('sslmode')).toBe('require');
+    expect(parsed.searchParams.get('application_name')).toBe('gma');
+    expect(decodeURIComponent(parsed.password)).toBe('p@ss:word');
+  });
+
   it('parameterizes values and rejects identifiers outside the private allowlist', async () => {
     let capturedQuery = '';
     let capturedArgs: unknown[] = [];
@@ -823,6 +860,119 @@ describe('Private schema PostgreSQL adapter', () => {
       .maybeSingle();
     expect(invalidColumn.error).not.toBeNull();
     expect(invalidColumn.data).toBeNull();
+  });
+
+  it('parameterizes batched bucket-key filters', async () => {
+    let capturedQuery = '';
+    let capturedArgs: unknown[] = [];
+    const privateClient = createPrivateSchemaClient(async (query, args) => {
+      capturedQuery = query;
+      capturedArgs = args;
+      return { rows: [], rowCount: 0 };
+    });
+    const bucketKeys = ["first' OR TRUE --", 'second-bucket'];
+
+    await privateClient
+      .from('auth_rate_limits')
+      .select('bucket_key, attempts, window_started_at, locked_until')
+      .in('bucket_key', bucketKeys);
+
+    expect(capturedQuery).toContain('"bucket_key" IN ($1, $2)');
+    expect(capturedQuery).not.toContain(bucketKeys[0]);
+    expect(capturedArgs).toEqual(bucketKeys);
+  });
+
+  it('retrieves both rate-limit buckets in one read and preserves active lockouts', async () => {
+    const { checkRateLimits } = await import('../supabase/functions/_shared/supabaseAdmin.ts');
+    const bucketKeys = ['ip-bucket', 'user-bucket'];
+    const futureLock = new Date(Date.now() + 120_000).toISOString();
+    let queriedKeys: unknown[] = [];
+    let queryCount = 0;
+    const privateClient = {
+      from: (table: string) => ({
+        select: (columns: string) => ({
+          in: (column: string, values: unknown[]) => {
+            expect(table).toBe('auth_rate_limits');
+            expect(columns).toContain('bucket_key');
+            expect(column).toBe('bucket_key');
+            queriedKeys = values;
+            queryCount++;
+            return Promise.resolve({
+              data: [
+                { bucket_key: 'ip-bucket', attempts: 5, locked_until: futureLock },
+                { bucket_key: 'user-bucket', attempts: 3, locked_until: null },
+              ],
+              error: null,
+            });
+          },
+        }),
+      }),
+    } as unknown as Parameters<typeof checkRateLimits>[0];
+
+    const results = await checkRateLimits(privateClient, bucketKeys);
+
+    expect(queryCount).toBe(1);
+    expect(queriedKeys).toEqual(bucketKeys);
+    expect(results).toEqual([
+      { blocked: true, attempts: 5, retryAfterMinutes: 2 },
+      { blocked: false, attempts: 0, retryAfterMinutes: 0 },
+    ]);
+  });
+
+  it('treats missing buckets as unlocked and expired locks as cleared', async () => {
+    const { checkRateLimits } = await import('../supabase/functions/_shared/supabaseAdmin.ts');
+    const privateClient = {
+      from: () => ({
+        select: () => ({
+          in: () =>
+            Promise.resolve({
+              data: [
+                {
+                  bucket_key: 'expired-bucket',
+                  attempts: 5,
+                  locked_until: new Date(Date.now() - 1_000).toISOString(),
+                },
+              ],
+              error: null,
+            }),
+        }),
+      }),
+    } as unknown as Parameters<typeof checkRateLimits>[0];
+
+    const results = await checkRateLimits(privateClient, ['expired-bucket', 'missing-bucket']);
+
+    expect(results).toEqual([
+      { blocked: false, attempts: 0, retryAfterMinutes: 0 },
+      { blocked: false, attempts: 0, retryAfterMinutes: 0 },
+    ]);
+  });
+
+  it('fails closed on batched rate-limit database errors and timeouts', async () => {
+    const { checkRateLimits } = await import('../supabase/functions/_shared/supabaseAdmin.ts');
+    const failedClient = {
+      from: () => ({
+        select: () => ({
+          in: () =>
+            Promise.resolve({
+              data: null,
+              error: { message: 'Private database query failed.' },
+            }),
+        }),
+      }),
+    } as unknown as Parameters<typeof checkRateLimits>[0];
+    const timedOutClient = {
+      from: () => ({
+        select: () => ({
+          in: () => new Promise(() => {}),
+        }),
+      }),
+    } as unknown as Parameters<typeof checkRateLimits>[0];
+
+    const failed = await checkRateLimits(failedClient, ['ip-bucket', 'user-bucket']);
+    const timedOut = await checkRateLimits(timedOutClient, ['ip-bucket', 'user-bucket'], 10);
+
+    expect(failed.every(result => result.unavailable && result.blocked)).toBe(true);
+    expect(timedOut.every(result => result.unavailable && result.blocked)).toBe(true);
   });
 
   it('sets the service role inside a transaction and rolls back failed queries', async () => {
@@ -974,26 +1124,46 @@ describe('2. Shared Edge Security Utilities (CORS, Timing-Safe, IP, Parent HMAC 
 });
 
 describe('3. bootstrap-first-admin Edge Function Security', () => {
-  it('fails closed without a trusted client IP instead of consuming a shared unknown bucket', async () => {
+  it('uses a global bootstrap rate-limit bucket when trusted client IP is unavailable', async () => {
     const mock = createMockSupabase();
     denoEnvMap.delete('GMA_TRUSTED_PROXY_IP_HEADER');
 
-    const response = await bootstrapMod.handleRequest(
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const response = await bootstrapMod.handleRequest(
+        new Request('https://fn.test/bootstrap-first-admin', {
+          method: 'POST',
+          headers: {
+            origin: 'http://localhost:3000',
+            'x-gma-bootstrap-token': 'invalid-token',
+            'x-real-ip': `203.0.113.${attempt + 1}`,
+            'cf-connecting-ip': `198.51.100.${attempt + 1}`,
+          },
+          body: JSON.stringify({}),
+        }),
+        mock.deps
+      );
+      expect(response.status).toBe(403);
+    }
+
+    const locked = await bootstrapMod.handleRequest(
       new Request('https://fn.test/bootstrap-first-admin', {
         method: 'POST',
         headers: {
           origin: 'http://localhost:3000',
           'x-gma-bootstrap-token': 'super-secret-bootstrap-token-2026-gma',
           'x-real-ip': '203.0.113.250',
-          'cf-connecting-ip': '203.0.113.251',
+          'cf-connecting-ip': '198.51.100.250',
         },
         body: JSON.stringify({}),
       }),
       mock.deps
     );
 
-    expect(response.status).toBe(503);
-    expect(mock.state.tables['gma_private.auth_rate_limits']).toHaveLength(0);
+    const limitRows = mock.state.tables['gma_private.auth_rate_limits'];
+    expect(locked.status).toBe(429);
+    expect(limitRows).toHaveLength(1);
+    expect(limitRows[0].scope).toBe('bootstrap');
+    expect(limitRows[0].attempts).toBe(5);
   });
 
   it('checks both lock state and admin rows on GET, rejects invalid tokens with rate-limit lockout, provisions gma.century once, and blocks replay with 409', async () => {
@@ -1417,6 +1587,8 @@ describe('5. parent-pin-auth Auth Token, Rate Limiting, & Snapshot Isolation', (
       mock.deps
     );
     expect(changeOk.status).toBe(200);
+    const changedJson = await changeOk.json();
+    expect(typeof changedJson.parentToken).toBe('string');
     expect(mock.state.pins.get(learnerId)?.pin).toBe('9173');
     expect(mock.state.pins.get(learnerId)?.mustChange).toBe(false);
 
@@ -1431,24 +1603,11 @@ describe('5. parent-pin-auth Auth Token, Rate Limiting, & Snapshot Isolation', (
     );
     expect(oldTokenReport.status).toBe(401);
 
-    // Re-authenticate with the changed PIN to obtain a revision-matched parent token.
-    const reauth = await parentPinMod.handleRequest(
-      new Request('https://fn.test/parent-pin-auth', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-real-ip': '203.0.113.80' },
-        body: JSON.stringify({ action: 'verify_pin', studentId: 'GMA-2026-001', pin: '9173' }),
-      }),
-      mock.deps
-    );
-    expect(reauth.status).toBe(200);
-    const reauthJson = await reauth.json();
-    const refreshedParentToken = reauthJson.parentToken as string;
-
-    // 5. get_published_report returns ONLY current published snapshot for authenticated learner
+    // The change response provides a new token tied to the incremented PIN-session revision.
     const reportRes = await parentPinMod.handleRequest(
       new Request('https://fn.test/parent-pin-auth', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-gma-parent-token': refreshedParentToken },
+        headers: { 'content-type': 'application/json', 'x-gma-parent-token': changedJson.parentToken as string },
         body: JSON.stringify({ action: 'get_published_report', learnerId }),
       }),
       mock.deps

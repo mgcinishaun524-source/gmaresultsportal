@@ -1,6 +1,6 @@
 import { buildCorsHeaders, jsonResponse } from '../_shared/cors.ts';
 import {
-  checkRateLimit,
+  checkRateLimits,
   clearRateLimit,
   consumeRateLimit,
   extractClientIp,
@@ -67,10 +67,7 @@ export async function handleRequest(req: Request, deps?: SupabaseClientDeps): Pr
     sha256Hex(`staff_login_user:${username}`),
   ]);
 
-  const [ipRl, userRl] = await Promise.all([
-    checkRateLimit(privateClient, ipBucketKey),
-    checkRateLimit(privateClient, userBucketKey),
-  ]);
+  const [ipRl, userRl] = await checkRateLimits(privateClient, [ipBucketKey, userBucketKey]);
 
   if (ipRl.unavailable || userRl.unavailable) {
     return jsonResponse(

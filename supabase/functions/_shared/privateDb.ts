@@ -1,4 +1,5 @@
 import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
+import type { PrivatePostgresPool } from './postgresPool.ts';
 
 export type PrivateSchemaClient = ReturnType<SupabaseClient['schema']>;
 
@@ -12,21 +13,23 @@ export type PrivateSqlExecutor = (
   args: unknown[]
 ) => Promise<PrivateSqlResult>;
 
-interface PostgresConnection {
-  queryObject<T extends Record<string, unknown> = Record<string, unknown>>(
-    query: string,
-    args?: unknown[]
-  ): Promise<{ rows: T[]; rowCount: number }>;
-  release(): void;
-}
-
-interface PostgresPool {
-  connect(): Promise<PostgresConnection>;
-}
-
 interface PrivateDatabaseError {
   message: string;
   code?: string;
+  diagnostic?: string;
+}
+
+interface PrivateDatabaseStageError extends Error {
+  code?: string;
+  diagnostic: string;
+}
+
+const PRIVATE_DB_CONNECTION_TIMEOUT_MS = 4_000;
+let privateDatabaseConfigLogged = false;
+
+interface PrivateDatabaseConnectionOptions {
+  source: 'GMA_PRIVATE_DB_URL' | 'SUPABASE_DB_URL';
+  projectRef: string;
 }
 
 interface PrivateQueryResult<T> {
@@ -90,10 +93,156 @@ function quoteAllowedIdentifier(value: string, allowed: readonly string[]): stri
   return `"${value}"`;
 }
 
+function stageDatabaseError(error: unknown, stage: string): PrivateDatabaseStageError {
+  const wrapped = new Error(
+    error instanceof Error ? error.message : 'Private database query failed.'
+  ) as PrivateDatabaseStageError;
+  wrapped.name = error instanceof Error ? error.name : 'Error';
+  wrapped.diagnostic = `private database stage ${stage} failed`;
+
+  if (
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    /^[0-9A-Z]{5}$/.test(error.code)
+  ) {
+    wrapped.code = error.code;
+  }
+  return wrapped;
+}
+
+export function ensurePostgresSslMode(connectionString: string): string {
+  let connectionUrl: URL;
+  try {
+    connectionUrl = new URL(connectionString);
+  } catch {
+    throw new Error('Private database connection URL is invalid.');
+  }
+  if (connectionUrl.protocol !== 'postgres:' && connectionUrl.protocol !== 'postgresql:') {
+    throw new Error('Private database connection URL must use PostgreSQL.');
+  }
+  connectionUrl.searchParams.set('sslmode', 'require');
+  return connectionUrl.toString();
+}
+
+function logPrivateDatabaseConfiguration(
+  connectionString: string,
+  options: PrivateDatabaseConnectionOptions
+): void {
+  if (privateDatabaseConfigLogged) return;
+  privateDatabaseConfigLogged = true;
+
+  try {
+    const connectionUrl = new URL(connectionString);
+    const username = decodeURIComponent(connectionUrl.username);
+    const expectedUsername = `postgres.${options.projectRef}`;
+    const safeSslModes = new Set(['disable', 'prefer', 'require', 'verify-ca', 'verify-full']);
+    const requestedSslMode = connectionUrl.searchParams.get('sslmode') || '';
+    const usernameFormat =
+      username === expectedUsername
+        ? 'shared-pooler username matches project'
+        : username === 'postgres'
+          ? 'postgres username'
+          : /^postgres\.[a-z0-9]+$/i.test(username)
+            ? 'shared-pooler username has a different project ref'
+            : 'other username format';
+
+    console.warn(
+      '[private-db] Connection metadata',
+      JSON.stringify({
+        source: options.source,
+        host: connectionUrl.hostname,
+        port: Number(connectionUrl.port || '5432'),
+        sharedPoolerHost: /\.pooler\.supabase\.com$/i.test(connectionUrl.hostname),
+        apSoutheast2PoolerHost: /^aws-\d+-ap-southeast-2\.pooler\.supabase\.com$/i.test(
+          connectionUrl.hostname
+        ),
+        usernameFormat,
+        database: connectionUrl.pathname.replace(/^\//, ''),
+        passwordPresent: Boolean(connectionUrl.password),
+        sslMode: safeSslModes.has(requestedSslMode) ? requestedSslMode : 'unspecified-or-invalid',
+      })
+    );
+  } catch {
+    console.error('[private-db] Connection metadata could not be parsed; credentials were not logged.');
+  }
+}
+
+function logPrivateDatabaseConnectionError(error: unknown): void {
+  const message = error instanceof Error ? error.message.toLowerCase() : '';
+  const classification =
+    /tenant or user not found|unknown tenant/.test(message)
+      ? 'pooler-tenant-or-user-not-found'
+      : /password authentication failed|invalid password|authentication failed/.test(message)
+        ? 'database-authentication-rejected'
+        : /database .* does not exist/.test(message)
+          ? 'database-name-not-found'
+          : /ssl|tls|certificate/.test(message)
+            ? 'tls-negotiation-failed'
+            : 'postgres-server-rejected-connection';
+  const errorName =
+    error instanceof Error && /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(error.name)
+      ? error.name
+      : 'UnknownError';
+  const errorCode =
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    (/^[0-9A-Z]{5}$/.test(error.code) ||
+      /^(ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ERR_INVALID_URL)$/.test(error.code))
+      ? error.code
+      : 'none';
+  console.error(
+    `[private-db] PostgreSQL connect rejected; type=${errorName}; code=${errorCode}; category=${classification}`
+  );
+}
+
+async function connectWithTimeout(
+  pool: PrivatePostgresPool
+): Promise<Awaited<ReturnType<PrivatePostgresPool['connect']>>> {
+  const connectionAttempt = pool.connect();
+  void connectionAttempt.catch(logPrivateDatabaseConnectionError);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error('Private database connection timed out.')),
+      PRIVATE_DB_CONNECTION_TIMEOUT_MS
+    );
+  });
+  try {
+    return await Promise.race([connectionAttempt, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function safeDatabaseError(error: unknown): PrivateDatabaseError {
+  if (error && typeof error === 'object' && 'diagnostic' in error) {
+    const diagnostic = (error as { diagnostic?: unknown }).diagnostic;
+    if (
+      typeof diagnostic === 'string' &&
+      /^private database stage (driver-import|pool-initialization|connection|transaction-begin|service-role|statement-timeout|query|commit|rollback) failed$/.test(
+        diagnostic
+      )
+    ) {
+      const code =
+        'code' in error &&
+        typeof error.code === 'string' &&
+        /^[0-9A-Z]{5}$/.test(error.code)
+          ? error.code
+          : undefined;
+      return {
+        message: 'Private database query failed.',
+        ...(code ? { code } : {}),
+        diagnostic,
+      };
+    }
+  }
   if (error && typeof error === 'object' && 'code' in error) {
     const code = (error as { code?: unknown }).code;
-    if (typeof code === 'string') {
+    if (typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code)) {
       return { message: 'Private database query failed.', code };
     }
   }
@@ -106,7 +255,7 @@ class PrivateTableQuery {
   private payload: Record<string, unknown> | null = null;
   private readonly filters: Array<{
     column: string;
-    operator: '=' | '<>';
+    operator: '=' | '<>' | 'in';
     value: unknown;
   }> = [];
 
@@ -148,6 +297,11 @@ class PrivateTableQuery {
     return this;
   }
 
+  in(column: string, values: unknown[]): this {
+    this.filters.push({ column, operator: 'in', value: values });
+    return this;
+  }
+
   async maybeSingle(): Promise<PrivateQueryResult<Record<string, unknown>>> {
     const result = await this.run(true);
     if (result.error) return result;
@@ -186,6 +340,15 @@ class PrivateTableQuery {
       const buildWhereClause = (): string => {
         const filters = this.filters.map(filter => {
           const column = quoteAllowedIdentifier(filter.column, allowedColumns);
+          if (filter.operator === 'in') {
+            const values = Array.isArray(filter.value) ? filter.value : [];
+            if (values.length === 0) return 'FALSE';
+            const placeholders = values.map(value => {
+              args.push(value);
+              return `$${args.length}`;
+            });
+            return `${column} IN (${placeholders.join(', ')})`;
+          }
           args.push(filter.value);
           return `${column} ${filter.operator} $${args.length}`;
         });
@@ -281,47 +444,69 @@ export function createPrivateSchemaClient(executeSql: PrivateSqlExecutor): Priva
 }
 
 export async function executeAsServiceRole(
-  pool: PostgresPool,
+  pool: PrivatePostgresPool,
   query: string,
   args: unknown[]
 ): Promise<PrivateSqlResult> {
-  const connection = await pool.connect();
+  let connection: Awaited<ReturnType<PrivatePostgresPool['connect']>> | undefined;
   let transactionOpen = false;
+  let stage = 'connection';
 
   try {
+    connection = await connectWithTimeout(pool);
+    stage = 'transaction-begin';
     await connection.queryObject('BEGIN');
     transactionOpen = true;
+    stage = 'service-role';
     await connection.queryObject('SET LOCAL ROLE service_role');
+    stage = 'statement-timeout';
     await connection.queryObject("SET LOCAL statement_timeout = '5000ms'");
+    stage = 'query';
     const result = await connection.queryObject(query, args);
+    stage = 'commit';
     await connection.queryObject('COMMIT');
     transactionOpen = false;
     return { rows: result.rows, rowCount: result.rowCount };
   } catch (error) {
     if (transactionOpen) {
+      stage = 'rollback';
       try {
         await connection.queryObject('ROLLBACK');
       } catch {
-        throw new Error('Private database query and transaction rollback failed.');
+        throw stageDatabaseError(error, 'rollback');
       }
     }
-    throw error;
+    throw stageDatabaseError(error, stage);
   } finally {
-    connection.release();
+    connection?.release();
   }
 }
 
-export function createPostgresPrivateSchemaClient(connectionString: string): PrivateSchemaClient {
+export function createPostgresPrivateSchemaClient(
+  connectionString: string,
+  options: PrivateDatabaseConnectionOptions
+): PrivateSchemaClient {
   if (!connectionString.trim()) {
-    throw new Error('SUPABASE_DB_URL is required for private database access.');
+    throw new Error('GMA_PRIVATE_DB_URL or SUPABASE_DB_URL is required for private database access.');
   }
+  const secureConnectionString = ensurePostgresSslMode(connectionString);
+  logPrivateDatabaseConfiguration(secureConnectionString, options);
 
-  let poolPromise: Promise<PostgresPool> | null = null;
+  let poolPromise: Promise<PrivatePostgresPool> | null = null;
   const executeSql: PrivateSqlExecutor = async (query, args) => {
     if (!poolPromise) {
-      poolPromise = import('@db/postgres').then(
-        ({ Pool }) => new Pool(connectionString, 1, true) as PostgresPool
-      );
+      poolPromise = import('./postgresPool.ts')
+        .then(({ createPrivatePostgresPool }) => {
+          try {
+            return createPrivatePostgresPool(secureConnectionString);
+          } catch (error) {
+            throw stageDatabaseError(error, 'pool-initialization');
+          }
+        })
+        .catch(error => {
+          if (error && typeof error === 'object' && 'diagnostic' in error) throw error;
+          throw stageDatabaseError(error, 'driver-import');
+        });
     }
     const pool = await poolPromise;
     return executeAsServiceRole(pool, query, args);

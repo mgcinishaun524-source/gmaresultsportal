@@ -46,8 +46,30 @@ export interface LearnerPinChangeResult {
 }
 
 function logRateLimitStoreFailure(operation: string, error: unknown): void {
-  const message = error instanceof Error ? error.message : 'Unknown rate-limit store error';
-  console.error(`Rate-limit ${operation} failed; denying the request.`, message);
+  const errorCode =
+    error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : '';
+  const errorDiagnostic =
+    error && typeof error === 'object' && 'diagnostic' in error && typeof error.diagnostic === 'string'
+      ? error.diagnostic
+      : '';
+  let diagnostic = 'Unknown rate-limit store error';
+  if (/^[0-9A-Z]{5}$/.test(errorCode)) {
+    diagnostic = `Database error code ${errorCode}`;
+  } else if (
+    /^private database stage (driver-import|pool-initialization|connection|transaction-begin|service-role|statement-timeout|query|commit|rollback) failed$/.test(
+      errorDiagnostic
+    )
+  ) {
+    diagnostic = errorDiagnostic;
+  } else if (
+    error instanceof Error &&
+    /^(lock read|attempt reservation|attempt reset) timed out$/.test(error.message)
+  ) {
+    diagnostic = error.message;
+  }
+  console.error(`Rate-limit ${operation} failed; denying the request. ${diagnostic}`);
 }
 
 async function awaitRateLimitQuery<T>(
@@ -218,6 +240,101 @@ export async function checkRateLimit(
   }
 }
 
+export async function checkRateLimits(
+  privateClient: PrivateSchemaClient,
+  bucketKeys: readonly string[],
+  timeoutMs = RATE_LIMIT_QUERY_TIMEOUT_MS
+): Promise<RateLimitResult[]> {
+  const unavailable = (): RateLimitResult[] =>
+    bucketKeys.map(() => ({
+      blocked: true,
+      attempts: 0,
+      retryAfterMinutes: 1,
+      unavailable: true,
+    }));
+  const failClosed = (error: unknown): RateLimitResult[] => {
+    logRateLimitStoreFailure('lock read', error);
+    return unavailable();
+  };
+
+  if (
+    bucketKeys.length === 0 ||
+    bucketKeys.some(bucketKey => !bucketKey) ||
+    !Number.isFinite(timeoutMs) ||
+    timeoutMs < 1
+  ) {
+    return failClosed(new Error('Invalid rate-limit configuration'));
+  }
+
+  const requestedKeys = new Set(bucketKeys);
+  const controller = new AbortController();
+  try {
+    const request = attachAbortSignal(
+      privateClient
+        .from('auth_rate_limits')
+        .select('bucket_key, attempts, window_started_at, locked_until')
+        .in('bucket_key', Array.from(requestedKeys)),
+      controller
+    );
+    const { data, error } = await awaitRateLimitQuery(
+      request,
+      controller,
+      'lock read',
+      timeoutMs
+    );
+
+    if (error) return failClosed(error);
+    if (!Array.isArray(data)) {
+      return failClosed(new Error('Malformed rate-limit response'));
+    }
+
+    const rowsByKey = new Map<string, Record<string, unknown>>();
+    for (const row of data) {
+      if (
+        !row ||
+        typeof row !== 'object' ||
+        Array.isArray(row) ||
+        typeof row.bucket_key !== 'string' ||
+        !requestedKeys.has(row.bucket_key) ||
+        rowsByKey.has(row.bucket_key)
+      ) {
+        return failClosed(new Error('Malformed rate-limit response'));
+      }
+      rowsByKey.set(row.bucket_key, row);
+    }
+
+    const results: RateLimitResult[] = [];
+    for (const bucketKey of bucketKeys) {
+      const row = rowsByKey.get(bucketKey);
+      if (!row?.locked_until) {
+        results.push({ blocked: false, attempts: 0, retryAfterMinutes: 0 });
+        continue;
+      }
+
+      const lockTs =
+        row.locked_until instanceof Date
+          ? row.locked_until.getTime()
+          : new Date(String(row.locked_until)).getTime();
+      if (!Number.isFinite(lockTs)) {
+        return failClosed(new Error('Malformed rate-limit lock timestamp'));
+      }
+      if (lockTs <= Date.now()) {
+        results.push({ blocked: false, attempts: 0, retryAfterMinutes: 0 });
+        continue;
+      }
+
+      results.push({
+        blocked: true,
+        attempts: Number(row.attempts || 0),
+        retryAfterMinutes: Math.max(1, Math.ceil((lockTs - Date.now()) / 60000)),
+      });
+    }
+    return results;
+  } catch (error) {
+    return failClosed(error);
+  }
+}
+
 export function getSupabaseClients(deps?: SupabaseClientDeps): {
   adminClient: SupabaseClient;
   anonClient: SupabaseClient;
@@ -236,7 +353,9 @@ export function getSupabaseClients(deps?: SupabaseClientDeps): {
     Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || readDefaultApiKey('SUPABASE_SECRET_KEYS');
   const anonKey =
     Deno.env.get('SUPABASE_ANON_KEY') || readDefaultApiKey('SUPABASE_PUBLISHABLE_KEYS');
-  const databaseUrl = Deno.env.get('SUPABASE_DB_URL') || '';
+  const gmaPrivateDatabaseUrl = Deno.env.get('GMA_PRIVATE_DB_URL') || '';
+  const databaseUrl = gmaPrivateDatabaseUrl || Deno.env.get('SUPABASE_DB_URL') || '';
+  const databaseUrlSource = gmaPrivateDatabaseUrl ? 'GMA_PRIVATE_DB_URL' : 'SUPABASE_DB_URL';
 
   if (!url || !serviceKey || !anonKey || !databaseUrl) {
     throw new Error('Missing required Supabase server environment variables.');
@@ -253,7 +372,12 @@ export function getSupabaseClients(deps?: SupabaseClientDeps): {
   return {
     adminClient: deps?.adminClient || createClient(url, serviceKey, clientOpts),
     anonClient: deps?.anonClient || createClient(url, anonKey, clientOpts),
-    privateClient: deps?.privateClient || createPostgresPrivateSchemaClient(databaseUrl),
+    privateClient:
+      deps?.privateClient ||
+      createPostgresPrivateSchemaClient(databaseUrl, {
+        source: databaseUrlSource,
+        projectRef: new URL(url).hostname.split('.')[0],
+      }),
   };
 }
 

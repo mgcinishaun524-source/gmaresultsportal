@@ -298,7 +298,7 @@ export const LandingPage: React.FC = () => {
               </span>
               <span className="text-[11px] opacity-90 block">
                 {supabaseConnected
-                  ? 'Supabase client configured. Production auth RPCs require backend schema provisioning.'
+                  ? 'Staging Supabase authentication is connected and verified. Production authentication has not been verified.'
                   : 'Supabase environment variables are not configured. Live PIN and staff login require active Supabase Auth & PostgreSQL deployment.'}
               </span>
             </div>
