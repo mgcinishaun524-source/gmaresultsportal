@@ -327,6 +327,7 @@ export interface PortalConfigurationBoundary {
   updateAcademicTerm(termId: string, updates: Partial<AcademicTerm>): boolean;
   updateAcademicTermAsync(termId: string, updates: Partial<AcademicTerm>): Promise<PortalOperationResult<AcademicTerm>>;
   getClasses(): SchoolClass[];
+  hydrateAdminClasses(): Promise<PortalOperationResult<{ count: number }>>;
   addClass(classData: Omit<SchoolClass, 'id' | 'learnerCount'>): SchoolClass;
   addClassAsync(classData: Omit<SchoolClass, 'id' | 'learnerCount'>): Promise<PortalOperationResult<SchoolClass>>;
   updateClass(classId: string, updates: Partial<SchoolClass>): boolean;

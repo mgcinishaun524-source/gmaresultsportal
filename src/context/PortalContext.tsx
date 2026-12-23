@@ -63,6 +63,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   });
   const [toasts, setToasts] = useState<ToastState[]>([]);
   const [refreshKey, setRefreshKey] = useState<number>(0);
+  const hasRemoteModules = Object.values(portalService.getRemoteModuleFlags()).some(Boolean);
 
   const refreshPortal = useCallback(() => {
     setBackendReadiness(portalService.getBackendReadiness());
@@ -148,6 +149,24 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const interval = setInterval(updatePendingCount, 5000);
     return () => clearInterval(interval);
   }, [updatePendingCount, refreshKey]);
+
+  useEffect(() => {
+    if (session?.role !== 'admin' || isOffline || hasRemoteModules) return;
+
+    let cancelled = false;
+    void portalService.hydrateAdminClasses().then(result => {
+      if (cancelled) return;
+      if (result.success) {
+        refreshPortal();
+      } else {
+        showToast(result.error || 'Unable to retrieve school classes.', 'error');
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.id, session?.role, isOffline, hasRemoteModules, refreshPortal, showToast]);
 
   // Hydrate initial staff session if remote flags are active
   useEffect(() => {

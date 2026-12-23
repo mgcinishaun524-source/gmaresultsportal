@@ -1681,6 +1681,72 @@ export class PortalService implements PortalDataBoundary {
     return [...this.classes];
   }
 
+  public async hydrateAdminClasses(): Promise<PortalOperationResult<{ count: number }>> {
+    const session = this.currentSession;
+    if (!session || session.role !== 'admin') {
+      return {
+        success: false,
+        error: 'Only an authenticated System Administrator can retrieve school classes.',
+        errorCode: session ? 'FORBIDDEN' : 'UNAUTHENTICATED',
+      };
+    }
+    if (this.isOffline()) {
+      return {
+        success: false,
+        error: 'School classes cannot be refreshed while offline.',
+        errorCode: 'OFFLINE',
+      };
+    }
+
+    const repo = this.getRepository();
+    if (!repo) {
+      return {
+        success: false,
+        error: 'Supabase client is not configured.',
+        errorCode: 'OFFLINE',
+      };
+    }
+
+    try {
+      const schoolId = session.schoolId || (await repo.resolveActorSchoolId());
+      if (!schoolId) {
+        return {
+          success: false,
+          error: 'Unable to resolve the administrator school scope.',
+          errorCode: 'UNAUTHENTICATED',
+        };
+      }
+      const classes = await repo.fetchSchoolClasses(schoolId);
+      const learnerCounts = new Map<string, number>();
+      for (const learner of this.learners) {
+        learnerCounts.set(learner.classId, (learnerCounts.get(learner.classId) || 0) + 1);
+      }
+
+      const existingClasses = new Map(this.classes.map(schoolClass => [schoolClass.id, schoolClass]));
+      this.classes = classes.map(schoolClass => {
+        const existing = existingClasses.get(schoolClass.id);
+        const classTeacher = this.staff.find(staff => staff.id === schoolClass.classTeacherId);
+        return {
+          ...schoolClass,
+          classTeacherName: classTeacher?.fullName || existing?.classTeacherName || '',
+          learnerCount: learnerCounts.get(schoolClass.id) ?? existing?.learnerCount ?? 0,
+        };
+      });
+      if (!session.schoolId) {
+        this.setSession({ ...session, schoolId });
+      }
+      saveStorage(STORAGE_KEYS.CLASSES, this.classes);
+      return { success: true, data: { count: this.classes.length }, synced: true };
+    } catch (err) {
+      const normalized = normalizeSupabaseError(err, 'Unable to retrieve school classes.');
+      return {
+        success: false,
+        error: normalized.message,
+        errorCode: normalized.errorCode,
+      };
+    }
+  }
+
   public addClass(classData: Omit<SchoolClass, 'id' | 'learnerCount'>): SchoolClass {
     const newClass: SchoolClass = {
       ...classData,

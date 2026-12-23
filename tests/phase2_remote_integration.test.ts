@@ -1478,6 +1478,82 @@ describe('Phase 2 — End-to-End Supabase Remote Workflows, Offline Sync & Secur
     expect(Object.values(readiness.remoteModules).every(v => v === false)).toBe(true);
   });
 
+  it('loads only the authenticated administrator school classes without enabling remote workflows', async () => {
+    const mock = createPhase2MockSupabase(edgeHandlers);
+    const schoolId = crypto.randomUUID();
+    const adminId = crypto.randomUUID();
+    const authUserId = crypto.randomUUID();
+    const ownClassId = crypto.randomUUID();
+    mock.state.tables['public.staff_profiles'].push({
+      id: adminId,
+      auth_user_id: authUserId,
+      school_id: schoolId,
+      full_name: 'Synthetic Admin',
+      username: 'synthetic.admin',
+      role: 'admin',
+      status: 'active',
+    });
+    mock.state.activeAccessToken = 'synthetic-admin-token';
+    mock.state.tokensToUserId.set(mock.state.activeAccessToken, authUserId);
+    mock.state.tables['public.school_classes'].push(
+      {
+        id: ownClassId,
+        school_id: schoolId,
+        name: 'Synthetic Form 1',
+        grade_level: 'Form 1',
+        section: 'Secondary',
+        class_teacher_staff_id: null,
+        capacity: 30,
+      },
+      {
+        id: crypto.randomUUID(),
+        school_id: crypto.randomUUID(),
+        name: 'Other School Form 1',
+        grade_level: 'Form 1',
+        section: 'Secondary',
+        class_teacher_staff_id: null,
+        capacity: 30,
+      }
+    );
+
+    const service = new PortalServiceClass({ supabaseClient: mock.browserClient });
+    service.setSession({ id: adminId, name: 'Synthetic Admin', role: 'admin' });
+
+    const result = await service.hydrateAdminClasses();
+
+    expect(result.success).toBe(true);
+    expect(result.data?.count).toBe(1);
+    expect(service.getClasses().map(schoolClass => schoolClass.id)).toEqual([ownClassId]);
+    expect(service.getCurrentSession()?.schoolId).toBe(schoolId);
+    expect(service.getRemoteModuleFlags()).toEqual({
+      schoolConfig: false,
+      learners: false,
+      staffHydration: false,
+      marksAndSubmissions: false,
+      approvalsAndCorrections: false,
+      comments: false,
+      attendance: false,
+      publicationAndSnapshots: false,
+    });
+  });
+
+  it('does not allow non-administrator sessions to hydrate administrator classes', async () => {
+    const mock = createPhase2MockSupabase(edgeHandlers);
+    const service = new PortalServiceClass({ supabaseClient: mock.browserClient });
+    service.setSession({
+      id: 'teacher-1',
+      schoolId: crypto.randomUUID(),
+      name: 'Synthetic Teacher',
+      role: 'teacher',
+    });
+
+    const result = await service.hydrateAdminClasses();
+
+    expect(result.success).toBe(false);
+    expect(result.errorCode).toBe('FORBIDDEN');
+    expect(service.getClasses()).toEqual([]);
+  });
+
   it('executes complete School E2E flow: Admin setup -> Teacher online/offline/conflict -> Headteacher review -> Snapshot Publish -> Parent access', async () => {
     const mock = createPhase2MockSupabase(edgeHandlers);
     const service = new PortalServiceClass({

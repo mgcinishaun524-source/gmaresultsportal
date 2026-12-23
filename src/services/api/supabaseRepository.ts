@@ -236,6 +236,34 @@ export class SupabasePortalRepository {
     return String(data);
   }
 
+  public async fetchSchoolClasses(schoolId: string): Promise<SchoolClass[]> {
+    const { data, error } = await this.client
+      .from('school_classes')
+      .select(
+        'id, school_id, section_id, grade_id, name, grade_level, section, class_teacher_staff_id, capacity'
+      )
+      .eq('school_id', schoolId)
+      .order('name', { ascending: true });
+
+    if (error) {
+      this.throwNormalized(error, 'Failed to retrieve school classes.');
+    }
+
+    return (data || []).map((row: any) => ({
+      id: String(row.id),
+      schoolId: String(row.school_id),
+      sectionId: row.section_id ? String(row.section_id) : undefined,
+      gradeId: row.grade_id ? String(row.grade_id) : undefined,
+      name: String(row.name),
+      gradeLevel: String(row.grade_level || ''),
+      section: String(row.section || 'Secondary'),
+      classTeacherId: row.class_teacher_staff_id ? String(row.class_teacher_staff_id) : '',
+      classTeacherName: '',
+      learnerCount: 0,
+      capacity: row.capacity !== null && row.capacity !== undefined ? Number(row.capacity) : undefined,
+    }));
+  }
+
   public async hydrateSchoolWorkspace(actorRole?: UserRole): Promise<HydratedSchoolWorkspace> {
     const [
       settingsRes,
